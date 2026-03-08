@@ -1,0 +1,34 @@
+# 缓存目录与文件
+.cache/
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境
+venv/
+.venv/
+env/
+.env/
+
+# 构建与分发
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+
+# 本地配置与日志
+.env.local
+*.log
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
