@@ -3,17 +3,18 @@ import shutil
 import uuid
 from pathlib import Path
 
+import httpx
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 
+from config import MODEL_STANDARD_URL, MODEL_CUSTOM_URL
 from database import get_conn
 from services import ensure_cycle_dirs, get_cycle_path
-from services.ml.segment import run_segment_on_image
 
 router = APIRouter(prefix="/api", tags=["detect"])
 
 
 @router.post("/detect")
-def detect_upload(
+async def detect_upload(
     file: UploadFile = File(...),
     project_id: int = Form(...),
     cycle_id: int = Form(...),
@@ -38,22 +39,40 @@ def detect_upload(
     ext = Path(file.filename or "img").suffix or ".jpg"
     unique_name = f"{uuid.uuid4().hex}{ext}"
     raw_path = raw_dir / unique_name
+
+    # 1. 先把原图保存在云端 uploads/ 目录
     with open(raw_path, "wb") as f:
         shutil.copyfileobj(file.file, f)
 
     result_name = f"result_{unique_name}"
     result_path = result_dir / result_name
 
-    # 根据前端传入的 op 选择不同模型
-    if op == 2:
-        try:
-            run_segment_on_image(raw_path, result_path, confidence=confidence, iou=iou)
-        except Exception as exc:
-            conn.close()
-            raise HTTPException(status_code=500, detail=f"模型推理失败: {exc}")
-    else:
-        # 默认行为：直接拷贝原图作为“结果图”
-        shutil.copy(raw_path, result_path)
+    # 2. 选择要请求的本地模型 URL（从 config 中读取，支持环境变量覆盖）
+    target_url = MODEL_CUSTOM_URL if op == 2 else MODEL_STANDARD_URL
+
+    # 3. 将原图发送给本地的算力节点
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            with open(raw_path, "rb") as image_file:
+                files = {"file": (unique_name, image_file, "image/jpeg")}
+                data = {"confidence": confidence, "iou": iou}
+
+                response = await client.post(target_url, files=files, data=data)
+                response.raise_for_status()
+
+                # 4. 把本地算力节点处理好的图片流，直接保存为结果图
+                with open(result_path, "wb") as res_file:
+                    res_file.write(response.content)
+
+    except httpx.RequestError as exc:
+        conn.close()
+        raise HTTPException(status_code=503, detail=f"无法连接到本地算力节点: {exc}")
+    except httpx.HTTPStatusError as exc:
+        conn.close()
+        raise HTTPException(status_code=500, detail=f"模型推理报错: {exc.response.text}")
+    except Exception as exc:
+        conn.close()
+        raise HTTPException(status_code=500, detail=f"系统错误: {exc}")
 
     raw_rel = f"project_{project_id}/cycle_{cycle_id}/raw/{unique_name}"
     result_rel = f"project_{project_id}/cycle_{cycle_id}/results/{result_name}"
