@@ -1,6 +1,7 @@
 """
 智慧桥梁健康监测平台 - FastAPI 入口
 双轨制：SQLite 存结构化数据 + uploads/ 存物理文件
+python -m uvicorn main:app --reload --host 0.0.0.0 --port 8080
 """
 import logging
 
@@ -57,6 +58,13 @@ app.include_router(detect_router)
 @app.on_event("startup")
 def startup():
     init_db()
+    # 可选：提前加载模型，减少首请求延迟（若未安装 ultralytics 或未放置权重，不阻断启动）
+    try:
+        from services.ml.segment import preload_models
+
+        preload_models()
+    except Exception as exc:
+        logger.warning("Model preload skipped: %s", exc)
 
 
 @app.exception_handler(RequestValidationError)

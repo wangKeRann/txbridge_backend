@@ -32,3 +32,36 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
+
+# 覆盖率/类型检查/测试产物
+.coverage
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+.pytype/
+.pyright/
+
+# 数据库/本地运行数据
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+database.db
+
+# 上传/推理结果（通常为本地产物，体积较大）
+uploads/
+
+# 机器学习模型权重/导出文件（通常不入库）
+*.pt
+*.pth
+*.ckpt
+*.onnx
+split.pt
+
+# 临时文件
+*.tmp
+*.temp
+*.bak

@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 
 from database import get_conn
 from services import ensure_cycle_dirs, get_cycle_path
+from services.ml.segment import run_segment_on_image
 
 router = APIRouter(prefix="/api", tags=["detect"])
 
@@ -18,7 +19,11 @@ def detect_upload(
     cycle_id: int = Form(...),
     confidence: float = Form(0.5),
     iou: float = Form(0.45),
+    op: int = Form(1),
 ):
+    if op not in (1, 2):
+        raise HTTPException(status_code=400, detail="不支持的检测模式")
+
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("SELECT id FROM inspection_cycles WHERE id = ? AND project_id = ?", (cycle_id, project_id))
@@ -38,7 +43,17 @@ def detect_upload(
 
     result_name = f"result_{unique_name}"
     result_path = result_dir / result_name
-    shutil.copy(raw_path, result_path)
+
+    # 根据前端传入的 op 选择不同模型
+    if op == 2:
+        try:
+            run_segment_on_image(raw_path, result_path, confidence=confidence, iou=iou)
+        except Exception as exc:
+            conn.close()
+            raise HTTPException(status_code=500, detail=f"模型推理失败: {exc}")
+    else:
+        # 默认行为：直接拷贝原图作为“结果图”
+        shutil.copy(raw_path, result_path)
 
     raw_rel = f"project_{project_id}/cycle_{cycle_id}/raw/{unique_name}"
     result_rel = f"project_{project_id}/cycle_{cycle_id}/results/{result_name}"
