@@ -8,6 +8,7 @@ class ProjectCreate(BaseModel):
     address: str = ""
     unit: str = ""
     remark: str = ""
+    tags: list[str] = []
 
 
 class CycleCreate(BaseModel):
@@ -18,3 +19,22 @@ class CycleCreate(BaseModel):
 
 class DetectionResultRemarksUpdate(BaseModel):
     remarks: str = ""
+
+
+class ReviewUpdate(BaseModel):
+    ids: list[int]
+    status: int  # 1 高危, 2 误判
+    remarks: str = ""
+
+
+class WorkOrderCreate(BaseModel):
+    project_id: int
+    cycle_id: int
+    unit: str = ""
+    deadline: str
+    remarks: str = ""
+    defect_ids: list[int]
+
+
+class WorkOrderStatusUpdate(BaseModel):
+    status: int  # 0待审核, 1进行中, 2已完成

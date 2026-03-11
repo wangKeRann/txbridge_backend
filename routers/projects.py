@@ -1,4 +1,5 @@
 """项目管理 API"""
+import json
 import logging
 import re
 import shutil
@@ -20,8 +21,8 @@ def create_project(p: ProjectCreate):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO projects (name, address, unit, remark) VALUES (?, ?, ?, ?)",
-        (p.name, p.address, p.unit, p.remark),
+        "INSERT INTO projects (name, address, unit, remark, tags) VALUES (?, ?, ?, ?, ?)",
+        (p.name, p.address, p.unit, p.remark, json.dumps(p.tags, ensure_ascii=False)),
     )
     project_id = cur.lastrowid
     conn.commit()
@@ -30,7 +31,7 @@ def create_project(p: ProjectCreate):
     project_dir = get_project_path(project_id)
     project_dir.mkdir(parents=True, exist_ok=True)
 
-    return {"id": project_id, "name": p.name, "msg": "创建成功"}
+    return {"id": project_id, "name": p.name, "tags": p.tags, "msg": "创建成功"}
 
 
 @router.get("/projects", response_model=list)
@@ -40,6 +41,7 @@ def list_projects():
     cur.execute("SELECT id, name, address, unit, remark, created_at FROM projects ORDER BY id DESC")
     rows = cur.fetchall()
     conn.close()
+    # list 接口保持轻量：如果未来前端也要显示 tags，可把 tags 列加回 SELECT 并在此处反序列化
     return [dict(r) for r in rows]
 
 
@@ -52,7 +54,17 @@ def get_project(project_id: int):
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="项目不存在")
-    return dict(row)
+    data = dict(row)
+    raw_tags = data.get("tags")
+    if raw_tags is None or raw_tags == "":
+        data["tags"] = []
+    else:
+        try:
+            parsed = json.loads(raw_tags)
+            data["tags"] = parsed if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            data["tags"] = []
+    return data
 
 
 @router.delete("/projects/{project_id}")
