@@ -14,3 +14,7 @@ class CycleCreate(BaseModel):
     project_id: int
     start_date: str  # YYYY-MM-DD
     end_date: Optional[str] = None
+
+
+class DetectionResultRemarksUpdate(BaseModel):
+    remarks: str = ""

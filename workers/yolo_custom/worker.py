@@ -1,8 +1,9 @@
 import os
 import shutil
 import uuid
+import base64
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from ultralytics import YOLO
 import cv2
 import numpy as np
@@ -147,8 +148,19 @@ async def do_segment(
         if not ok or not os.path.exists(result_image_path):
             raise HTTPException(status_code=500, detail="结果图保存失败")
 
-        # 4. 直接把图片文件返回给云端
-        return FileResponse(result_image_path, media_type="image/jpeg")
+        # 返回图片 base64 + 检测结果列表，供云端落库（病害类型、几何参数、严重程度）
+        detections = []
+        if getattr(result0, "boxes", None) is not None:
+            for b in result0.boxes:
+                cls_id = int(b.cls[0].item())
+                eng_label = result0.names.get(cls_id, str(cls_id))
+                conf_v = float(b.conf[0].item()) if getattr(b, "conf", None) is not None else None
+                detections.append({"class": str(eng_label), "confidence": conf_v})
+        with open(result_image_path, "rb") as f:
+            image_b64 = base64.b64encode(f.read()).decode("utf-8")
+        return JSONResponse(
+            content={"image_base64": image_b64, "detections": detections}
+        )
 
     finally:
         # 可选：清理临时原图，防止本地硬盘爆满

@@ -7,6 +7,8 @@ from config import DB_PATH, UPLOADS_ROOT
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
+
+    # 项目表
     cur.execute("""
         CREATE TABLE IF NOT EXISTS projects (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -14,20 +16,12 @@ def init_db():
             address TEXT,
             unit TEXT,
             remark TEXT,
+            tags TEXT,                                  -- 项目标签（JSON 字符串，预留扩展）
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    # 兼容旧版 projects 表：补齐缺失的列，避免 SELECT 时因列不存在报错
-    cur.execute("PRAGMA table_info(projects)")
-    project_cols = {r[1] for r in cur.fetchall()}
-    if "address" not in project_cols:
-        cur.execute("ALTER TABLE projects ADD COLUMN address TEXT")
-    if "unit" not in project_cols:
-        cur.execute("ALTER TABLE projects ADD COLUMN unit TEXT")
-    if "remark" not in project_cols:
-        cur.execute("ALTER TABLE projects ADD COLUMN remark TEXT")
-    if "created_at" not in project_cols:
-        cur.execute("ALTER TABLE projects ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+
+    # 巡检周期表
     cur.execute("""
         CREATE TABLE IF NOT EXISTS inspection_cycles (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,30 +32,8 @@ def init_db():
             FOREIGN KEY (project_id) REFERENCES projects(id)
         )
     """)
-    # 迁移：若存在 cycle_date 列则重建表，移除 cycle_date
-    cur.execute("PRAGMA table_info(inspection_cycles)")
-    cols = [r[1] for r in cur.fetchall()]
-    if "cycle_date" in cols:
-        cur.execute("""
-            CREATE TABLE inspection_cycles_new (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL,
-                start_date TEXT NOT NULL,
-                end_date TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (project_id) REFERENCES projects(id)
-            )
-        """)
-        cur.execute("""
-            INSERT INTO inspection_cycles_new (id, project_id, start_date, end_date, created_at)
-            SELECT id, project_id,
-                COALESCE(NULLIF(trim(start_date), ''), cycle_date),
-                COALESCE(NULLIF(trim(end_date), ''), cycle_date),
-                created_at
-            FROM inspection_cycles
-        """)
-        cur.execute("DROP TABLE inspection_cycles")
-        cur.execute("ALTER TABLE inspection_cycles_new RENAME TO inspection_cycles")
+
+    # 检测结果表（直接带上业务升级字段）
     cur.execute("""
         CREATE TABLE IF NOT EXISTS detection_results (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,10 +45,31 @@ def init_db():
             geom_params TEXT,
             severity TEXT,
             confidence REAL,
+            review_status INTEGER DEFAULT 0,           -- 0待复检, 1高危, 2模型误判
+            work_order_id INTEGER,                     -- 绑定的工单ID
+            remarks TEXT,                              -- 人工备注（替代展示置信度等）
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (cycle_id) REFERENCES inspection_cycles(id)
         )
     """)
+
+    # 维修工单表
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS work_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_no TEXT NOT NULL,                    -- 工单编号
+            project_id INTEGER NOT NULL,               -- 关联项目
+            cycle_id INTEGER NOT NULL,                 -- 关联周期
+            unit TEXT,                                 -- 负责单位
+            deadline TEXT,                             -- 要求完成时间
+            status INTEGER DEFAULT 0,                  -- 0待审核, 1进行中, 2已完成
+            remarks TEXT,                              -- 工单备注
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (project_id) REFERENCES projects(id),
+            FOREIGN KEY (cycle_id) REFERENCES inspection_cycles(id)
+        )
+    """)
+
     conn.commit()
     conn.close()
     UPLOADS_ROOT.mkdir(parents=True, exist_ok=True)
