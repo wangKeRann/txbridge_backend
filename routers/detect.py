@@ -90,13 +90,14 @@ async def detect_upload(
     result_rel = f"project_{project_id}/cycle_{cycle_id}/results/{result_name}"
     cur.execute(
         """INSERT INTO detection_results 
-           (cycle_id, filename, raw_path, result_path, defect_type, geom_params, severity, remarks)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+           (cycle_id, filename, raw_path, result_path, op, defect_type, geom_params, severity, remarks)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             cycle_id,
             file.filename or unique_name,
             raw_rel,
             result_rel,
+            op,
             defect_type_cn,
             geom_params,
             severity,
@@ -112,6 +113,7 @@ async def detect_upload(
         "filename": file.filename or unique_name,
         "raw_url": f"/uploads/{raw_rel}",
         "result_url": f"/uploads/{result_rel}",
+        "op": op,
         "defect_type": defect_type_cn,
         "geom_params": geom_params,
         "severity": severity,
@@ -124,7 +126,7 @@ def list_detection_results(cycle_id: int):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        """SELECT id, filename, raw_path, result_path, defect_type, geom_params, severity,
+        """SELECT id, filename, raw_path, result_path, op, defect_type, geom_params, severity,
                   review_status, work_order_id, remarks
            FROM detection_results WHERE cycle_id = ? ORDER BY id DESC""",
         (cycle_id,),

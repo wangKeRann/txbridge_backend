@@ -41,6 +41,7 @@ def init_db():
             filename TEXT NOT NULL,
             raw_path TEXT NOT NULL,
             result_path TEXT,
+            op INTEGER DEFAULT 1,                       -- 1=Mask(分割) 2=Box(检测)
             defect_type TEXT,
             geom_params TEXT,
             severity TEXT,
@@ -52,6 +53,16 @@ def init_db():
             FOREIGN KEY (cycle_id) REFERENCES inspection_cycles(id)
         )
     """)
+
+    # 兼容旧库：补齐 detection_results.op 字段
+    try:
+        cur.execute("PRAGMA table_info(detection_results)")
+        cols = {row[1] for row in cur.fetchall()}  # row = (cid, name, type, notnull, dflt_value, pk)
+        if "op" not in cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN op INTEGER DEFAULT 1")
+    except Exception:
+        # 初始化阶段不因补列失败而阻断启动
+        pass
 
     # 维修工单表
     cur.execute("""
