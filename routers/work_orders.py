@@ -11,6 +11,22 @@ from models import WorkOrderCreate, WorkOrderStatusUpdate
 router = APIRouter(prefix="/api/work-orders", tags=["work-orders"])
 
 
+_STATUS_TEXT_MAP: dict[int, str] = {
+    0: "待办",
+    1: "待审核",
+    2: "已完成",
+}
+
+
+def _status_text(status: int | None) -> str:
+    """将状态码转为中文文案，统一后端维护。"""
+    try:
+        n = int(status) if status is not None else 0
+    except (TypeError, ValueError):
+        return "未知"
+    return _STATUS_TEXT_MAP.get(n, "未知")
+
+
 def _make_order_no(project_id: int) -> str:
     ts = datetime.now().strftime("%Y%m%d%H%M%S")
     rnd = random.randint(1000, 9999)
@@ -166,7 +182,13 @@ def list_work_orders(project_id: int | None = None):
         )
     rows = cur.fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+
+    result: list[dict] = []
+    for r in rows:
+        d = dict(r)
+        d["status_text"] = _status_text(d.get("status"))
+        result.append(d)
+    return result
 
 
 @router.get("/{order_id}")
@@ -208,6 +230,7 @@ def get_work_order_detail(order_id: int):
     data = dict(w)
     data["defects"] = defects
     data["defect_count"] = len(defects)
+    data["status_text"] = _status_text(data.get("status"))
     return data
 
 
