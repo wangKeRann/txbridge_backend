@@ -211,7 +211,9 @@ def get_work_order_detail(order_id: int):
         raise HTTPException(status_code=404, detail="工单不存在")
 
     cur.execute(
-        """SELECT id, defect_type, severity, geom_params, raw_path, result_path, review_status, work_order_id, remarks
+        """SELECT id, defect_type, severity, geom_params, raw_path, result_path,
+                  review_status, work_order_id, remarks,
+                  repair_status, repair_pic_path, repair_remark, repaired_at
            FROM detection_results
            WHERE work_order_id = ?
            ORDER BY id DESC""",
@@ -225,6 +227,7 @@ def get_work_order_detail(order_id: int):
         d = dict(r)
         d["raw_url"] = f"/uploads/{d['raw_path']}" if d.get("raw_path") else None
         d["result_url"] = f"/uploads/{d['result_path']}" if d.get("result_path") else None
+        d["repair_pic_url"] = f"/uploads/{d['repair_pic_path']}" if d.get("repair_pic_path") else None
         defects.append(d)
 
     data = dict(w)

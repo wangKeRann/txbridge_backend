@@ -13,7 +13,14 @@ from fastapi.responses import JSONResponse
 
 from config import UPLOADS_ROOT
 from database import init_db
-from routers import projects_router, cycles_router, detect_router, reviews_router, work_orders_router
+from routers import (
+    projects_router,
+    cycles_router,
+    detect_router,
+    reviews_router,
+    work_orders_router,
+    mini_program_router,
+)
 
 app = FastAPI(title="智慧桥梁监测 API", version="1.0")
 logger = logging.getLogger("uvicorn.error")
@@ -55,6 +62,7 @@ app.include_router(projects_router)
 app.include_router(detect_router)
 app.include_router(reviews_router)
 app.include_router(work_orders_router)
+app.include_router(mini_program_router)
 
 
 @app.on_event("startup")

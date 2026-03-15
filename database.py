@@ -54,14 +54,22 @@ def init_db():
         )
     """)
 
-    # 兼容旧库：补齐 detection_results.op 字段
+    # 兼容旧库：补齐 detection_results 字段
     try:
         cur.execute("PRAGMA table_info(detection_results)")
-        cols = {row[1] for row in cur.fetchall()}  # row = (cid, name, type, notnull, dflt_value, pk)
-        if "op" not in cols:
+        dr_cols = {row[1] for row in cur.fetchall()}
+        if "op" not in dr_cols:
             cur.execute("ALTER TABLE detection_results ADD COLUMN op INTEGER DEFAULT 1")
+        # 修复状态相关（一线工人处理结果）
+        if "repair_status" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN repair_status INTEGER DEFAULT 0")
+        if "repair_pic_path" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN repair_pic_path TEXT")
+        if "repair_remark" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN repair_remark TEXT")
+        if "repaired_at" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN repaired_at TIMESTAMP")
     except Exception:
-        # 初始化阶段不因补列失败而阻断启动
         pass
 
     # 维修工单表
@@ -84,6 +92,7 @@ def init_db():
     conn.commit()
     conn.close()
     UPLOADS_ROOT.mkdir(parents=True, exist_ok=True)
+    (UPLOADS_ROOT / "repairs").mkdir(parents=True, exist_ok=True)
 
 
 def get_conn():
