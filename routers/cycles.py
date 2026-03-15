@@ -9,7 +9,7 @@ from models import CycleCreate
 from services import get_cycle_path, ensure_cycle_dirs
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api", tags=["cycles"])
+router = APIRouter(prefix="", tags=["cycles"])
 
 
 @router.post("/cycles", response_model=dict)

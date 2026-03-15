@@ -13,7 +13,7 @@ from services import get_project_path
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api", tags=["projects"])
+router = APIRouter(prefix="", tags=["projects"])
 
 
 @router.post("/projects", response_model=dict)

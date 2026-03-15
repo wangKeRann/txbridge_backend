@@ -2,34 +2,42 @@ import os
 import shutil
 import uuid
 import base64
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, APIRouter, UploadFile, File, Form, HTTPException
+from fastapi.responses import JSONResponse
 from ultralytics import YOLO
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-app = FastAPI(title="YOLO Standard Inference Worker")
-# 标准模型权重路径：使用相对当前文件的路径，例如 best_standard.pt
+app = FastAPI(title="YOLO Custom Inference Worker (8002)")
+
+# 核心修改：增加 /api 前缀路由
+router = APIRouter(prefix="/api", tags=["inference"])
+
+# 标准模型权重路径
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# 8002 对应的权重文件名
 MODEL_PATH = os.path.join(BASE_DIR, "best_standard.pt")
-# 中文字体：优先当前目录 simhei.ttf，否则尝试系统字体（如 Windows 微软雅黑）
+
+# 中文字体路径
 FONT_PATH = os.path.join(BASE_DIR, "simhei.ttf")
 if not os.path.isfile(FONT_PATH):
     _win_font = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "Fonts", "msyh.ttc")
     FONT_PATH = _win_font if os.path.isfile(_win_font) else None
 
-PORT = 8001
+# 核心修改：端口对齐为 8002
+PORT = 8002
+
 try:
     model = YOLO(model=MODEL_PATH)
-    print("标准模型加载成功！")
+    print(f"8002 分割模型加载成功！路径: {MODEL_PATH}")
 except Exception as e:
-    print(f"标准模型加载失败: {e}")
+    print(f"8002 模型加载失败: {e}")
 
 TEMP_DIR = "temp_runs"
 os.makedirs(TEMP_DIR, exist_ok=True)
 
-# 英文类别 -> 中文显示（标准模型类别可按需扩充）
+# 英文类别 -> 中文显示
 label_map = {
     "crack": "裂缝",
     "efflorescence": "泛碱",
@@ -41,7 +49,6 @@ color_map = {
     "efflorescence": (190, 180, 50),
     "spalling": (60, 130, 240),
 }
-
 
 def _draw_chinese_label(
     img_bgr: np.ndarray,
@@ -73,8 +80,8 @@ def _draw_chinese_label(
     draw.text((x1, text_bg_y1), text, fill=text_color, font=font)
     return cv2.cvtColor(np.array(pil_im), cv2.COLOR_RGB2BGR)
 
-
-@app.post("/segment")
+# 核心修改：路径设为 /segment，最终访问路径为 /api/segment
+@router.post("/segment")
 async def do_segment(
     file: UploadFile = File(...),
     confidence: float = Form(0.5),
@@ -83,12 +90,12 @@ async def do_segment(
     """接收云端主后端发来的原图，使用标准 YOLO 模型做分割，并返回结果图（中文标签）。"""
     temp_filename = f"{uuid.uuid4().hex}.jpg"
     temp_path = os.path.join(TEMP_DIR, temp_filename)
-    # 1. 接收云端发来的原图
+    
     with open(temp_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
+    
     run_name = f"run_{uuid.uuid4().hex}"
     try:
-        # 2. 执行推理（不自动保存，由我们画中文后再存）
         results = model.predict(
             source=temp_path,
             conf=confidence,
@@ -101,7 +108,7 @@ async def do_segment(
         if not results:
             raise HTTPException(status_code=500, detail="模型未返回结果")
         result0 = results[0]
-        # 有中文字体时先画框不画字，再叠中文；没有字体则直接画英文标签
+        
         if FONT_PATH:
             try:
                 img = result0.plot(labels=False)
@@ -112,7 +119,7 @@ async def do_segment(
                 img = result0.plot(labels=True)
             except TypeError:
                 img = result0.plot()
-        # 若有检测框且存在中文字体，叠加中文标签；否则保留无标签图（或可改为 labels=True 显示英文）
+
         if FONT_PATH and getattr(result0, "boxes", None) is not None and len(result0.boxes) > 0:
             for b in result0.boxes:
                 coords = b.xyxy[0].tolist()
@@ -124,13 +131,12 @@ async def do_segment(
                 img = _draw_chinese_label(
                     img, display_text, coords, eng_label, font_path=FONT_PATH
                 )
+        
         save_dir = os.path.join(TEMP_DIR, run_name)
         os.makedirs(save_dir, exist_ok=True)
         result_image_path = os.path.join(save_dir, temp_filename)
-        ok = cv2.imwrite(result_image_path, img)
-        if not ok or not os.path.exists(result_image_path):
-            raise HTTPException(status_code=500, detail="结果图保存失败")
-        # 收集检测结果供云端落库（病害类型 + 可选置信度）
+        cv2.imwrite(result_image_path, img)
+
         detections = []
         if getattr(result0, "boxes", None) is not None:
             for b in result0.boxes:
@@ -138,14 +144,20 @@ async def do_segment(
                 eng_label = result0.names.get(cls_id, str(cls_id))
                 conf_v = float(b.conf[0].item()) if getattr(b, "conf", None) is not None else None
                 detections.append({"class": str(eng_label), "confidence": conf_v})
+        
         with open(result_image_path, "rb") as f:
             image_b64 = base64.b64encode(f.read()).decode("utf-8")
+        
         return JSONResponse(
             content={"image_base64": image_b64, "detections": detections}
         )
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
+
+# 将 router 挂载到 app 上
+app.include_router(router)
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=PORT)

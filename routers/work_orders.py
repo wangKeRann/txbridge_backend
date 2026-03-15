@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from database import get_conn
 from models import WorkOrderCreate, WorkOrderStatusUpdate
 
-router = APIRouter(prefix="/api/work-orders", tags=["work-orders"])
+router = APIRouter(prefix="/work-orders", tags=["work-orders"])
 
 
 _STATUS_TEXT_MAP: dict[int, str] = {
@@ -55,8 +55,9 @@ def get_candidates(project_id: int, cycle_id: int):
     items = []
     for r in rows:
         d = dict(r)
-        d["raw_url"] = f"/uploads/{d['raw_path']}" if d.get("raw_path") else None
-        d["result_url"] = f"/uploads/{d['result_path']}" if d.get("result_path") else None
+        # --- 核心修正：补齐 /api 前缀 ---
+        d["raw_url"] = f"/api/uploads/{d['raw_path']}" if d.get("raw_path") else None
+        d["result_url"] = f"/api/uploads/{d['result_path']}" if d.get("result_path") else None
         items.append(d)
     return items
 
@@ -225,9 +226,10 @@ def get_work_order_detail(order_id: int):
     defects = []
     for r in rows:
         d = dict(r)
-        d["raw_url"] = f"/uploads/{d['raw_path']}" if d.get("raw_path") else None
-        d["result_url"] = f"/uploads/{d['result_path']}" if d.get("result_path") else None
-        d["repair_pic_url"] = f"/uploads/{d['repair_pic_path']}" if d.get("repair_pic_path") else None
+        # --- 核心修正：补齐 /api 前缀 ---
+        d["raw_url"] = f"/api/uploads/{d['raw_path']}" if d.get("raw_path") else None
+        d["result_url"] = f"/api/uploads/{d['result_path']}" if d.get("result_path") else None
+        d["repair_pic_url"] = f"/api/uploads/{d['repair_pic_path']}" if d.get("repair_pic_path") else None
         defects.append(d)
 
     data = dict(w)
@@ -250,4 +252,3 @@ def update_work_order_status(order_id: int, payload: WorkOrderStatusUpdate):
     conn.commit()
     conn.close()
     return {"msg": "已更新", "order_id": order_id, "status": payload.status}
-

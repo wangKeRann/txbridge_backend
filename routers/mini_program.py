@@ -10,7 +10,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from config import UPLOADS_ROOT
 from database import get_conn
 
-router = APIRouter(prefix="/api/mini-program", tags=["mini-program"])
+router = APIRouter(prefix="/mini-program", tags=["mini-program"])
 
 
 @router.post("/defect/{defect_id}/repair")

@@ -1,4 +1,5 @@
-"""人工复检校验 API
+"""
+人工复检校验 API
 
 review_status:
 0 待复检（默认）
@@ -17,15 +18,16 @@ from config import UPLOADS_ROOT
 from database import get_conn
 from models import ReviewUpdate
 
-router = APIRouter(prefix="/api/reviews", tags=["reviews"])
+router = APIRouter(prefix="/reviews", tags=["reviews"])
 
 
 def _cycle_review_dir(project_id: int, cycle_id: int) -> Path:
-    # uploads/project_{id}/cycle_{id}/reviewed/{high_risk|misjudge}/
+    """生成归档目录：uploads/project_{id}/cycle_{id}/reviewed/"""
     return UPLOADS_ROOT / f"project_{project_id}" / f"cycle_{cycle_id}" / "reviewed"
 
 
 def _resolve_project_id_by_cycle(cur, cycle_id: int) -> int:
+    """根据周期ID反查项目ID"""
     cur.execute("SELECT project_id FROM inspection_cycles WHERE id = ?", (cycle_id,))
     row = cur.fetchone()
     if not row:
@@ -34,12 +36,17 @@ def _resolve_project_id_by_cycle(cur, cycle_id: int) -> int:
 
 
 def _archive_one(item: dict, project_id: int, status: int):
-    # item: detection_results row dict
+    """
+    将选中的病害记录物理归档到 reviewed 文件夹中，并生成元数据
+    """
     cycle_id = int(item["cycle_id"])
     base_dir = _cycle_review_dir(project_id, cycle_id)
-    target_dir = base_dir / ("high_risk" if status == 1 else "misjudge") / f"result_{item['id']}"
+    # 归档子目录名：high_risk 或 misjudge
+    folder_type = "high_risk" if status == 1 else "misjudge"
+    target_dir = base_dir / folder_type / f"result_{item['id']}"
     target_dir.mkdir(parents=True, exist_ok=True)
 
+    # 构造元数据
     meta = {
         "id": item["id"],
         "cycle_id": item["cycle_id"],
@@ -55,8 +62,10 @@ def _archive_one(item: dict, project_id: int, status: int):
         "result_path": item.get("result_path"),
     }
 
+    # 写入 meta.json
     (target_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    # 物理拷贝原图
     raw_rel = item.get("raw_path")
     if raw_rel:
         raw_src = UPLOADS_ROOT / raw_rel
@@ -64,6 +73,7 @@ def _archive_one(item: dict, project_id: int, status: int):
             (target_dir / "raw").mkdir(parents=True, exist_ok=True)
             shutil.copy2(raw_src, (target_dir / "raw" / raw_src.name))
 
+    # 物理拷贝检测结果图
     res_rel = item.get("result_path")
     if res_rel:
         res_src = UPLOADS_ROOT / res_rel
@@ -74,9 +84,15 @@ def _archive_one(item: dict, project_id: int, status: int):
 
 @router.get("/list")
 def get_review_list(cycle_id: int, status: int = 0):
-    """获取复检列表（左侧通常展示 status=0 的待处理图片）"""
+    """
+    获取复检列表
+    status=0: 待复检（默认）
+    status=1: 已确认高危
+    status=2: 误判
+    """
     if status not in (0, 1, 2):
         raise HTTPException(status_code=400, detail="无效的状态值")
+    
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
@@ -89,18 +105,24 @@ def get_review_list(cycle_id: int, status: int = 0):
     )
     rows = cur.fetchall()
     conn.close()
+    
     items = []
     for r in rows:
         d = dict(r)
-        d["raw_url"] = f"/uploads/{d['raw_path']}" if d.get("raw_path") else None
-        d["result_url"] = f"/uploads/{d['result_path']}" if d.get("result_path") else None
+        # --- 核心修正：补齐 /api 前缀以适配前端和 Nginx ---
+        d["raw_url"] = f"/api/uploads/{d['raw_path']}" if d.get("raw_path") else None
+        d["result_url"] = f"/api/uploads/{d['result_path']}" if d.get("result_path") else None
         items.append(d)
     return items
 
 
 @router.put("/status")
 def update_review_status(payload: ReviewUpdate):
-    """批量提交复检结果，并归档原图/检测图+元数据到 reviewed 目录"""
+    """
+    批量提交复检结果
+    1. 更新数据库状态
+    2. 执行文件物理归档
+    """
     if payload.status not in (1, 2):
         raise HTTPException(status_code=400, detail="无效的状态值")
     if not payload.ids:
@@ -109,7 +131,7 @@ def update_review_status(payload: ReviewUpdate):
     conn = get_conn()
     cur = conn.cursor()
 
-    # 拉取这些记录（用于归档 + 校验）
+    # 1. 查询这些记录用于后续归档
     placeholders = ",".join(["?"] * len(payload.ids))
     cur.execute(
         f"""SELECT id, cycle_id, filename, raw_path, result_path, defect_type, geom_params, severity,
@@ -123,15 +145,16 @@ def update_review_status(payload: ReviewUpdate):
         conn.close()
         raise HTTPException(status_code=404, detail="未找到任何检测记录")
 
-    # 同一批次允许跨 cycle，但归档要按各自 cycle 的 project_id 来
     rows_dict = [dict(r) for r in rows]
+    
+    # 缓存 cycle_id 对应的 project_id
     cycle_to_project: dict[int, int] = {}
     for item in rows_dict:
-        cycle_id = int(item["cycle_id"])
-        if cycle_id not in cycle_to_project:
-            cycle_to_project[cycle_id] = _resolve_project_id_by_cycle(cur, cycle_id)
+        cid = int(item["cycle_id"])
+        if cid not in cycle_to_project:
+            cycle_to_project[cid] = _resolve_project_id_by_cycle(cur, cid)
 
-    # 执行更新（可选写入备注）
+    # 2. 执行数据库状态更新
     new_remarks = (payload.remarks or "").strip()
     if new_remarks != "":
         cur.execute(
@@ -147,20 +170,25 @@ def update_review_status(payload: ReviewUpdate):
                 WHERE id IN ({placeholders})""",
             [payload.status] + payload.ids,
         )
+    
     updated_count = cur.rowcount
     conn.commit()
 
-    # 归档文件（失败不回滚数据库，避免卡死操作；同时保证目录存在）
+    # 3. 物理归档文件
     archived = 0
     for item in rows_dict:
         try:
-            project_id = cycle_to_project[int(item["cycle_id"])]
-            _archive_one(item, project_id=project_id, status=payload.status)
+            pid = cycle_to_project[int(item["cycle_id"])]
+            _archive_one(item, project_id=pid, status=payload.status)
             archived += 1
-        except Exception:
-            # 归档失败时，保持接口仍然成功返回，前端可通过 meta.json 缺失判断后续补偿
+        except Exception as e:
+            # 记录错误但不中断循环
+            print(f"归档失败 (ID: {item['id']}): {e}")
             continue
 
     conn.close()
-    return {"msg": f"成功更新 {updated_count} 条记录", "updated": updated_count, "archived": archived}
-
+    return {
+        "msg": f"成功更新 {updated_count} 条记录", 
+        "updated": updated_count, 
+        "archived": archived
+    }
