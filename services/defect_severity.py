@@ -89,3 +89,50 @@ def random_geom_and_severity(defect_type_cn: str) -> Tuple[str, str]:
     # 未知类型给一个默认
     geom = "长:0.5m, 宽:0.1mm"
     return geom, "中等"
+
+
+def is_high_risk_detection(total_defects: int, max_confidence: float, threshold: float = 0.9) -> bool:
+    """
+    检测结果是否为高危：
+    规则：存在至少 1 个病害，且该图最高置信度 >= threshold（默认 0.9）。
+    """
+    try:
+        defects = int(total_defects or 0)
+    except (TypeError, ValueError):
+        defects = 0
+
+    try:
+        conf = float(max_confidence or 0.0)
+    except (TypeError, ValueError):
+        conf = 0.0
+
+    return defects >= 1 and conf >= threshold
+
+
+def severity_from_detection(
+    total_defects: int,
+    max_confidence: float,
+    *,
+    high_threshold: float = 0.9,
+    mid_threshold: float = 0.6,
+) -> str:
+    """
+    将模型检测统计映射为前端展示用的危险等级：
+    - 高危：存在至少 1 个病害，且 max_confidence >= 0.9
+    - 中等：存在至少 1 个病害，且 max_confidence >= 0.6（但 < 0.9）
+    - 轻微：其他情况
+    """
+    try:
+        defects = int(total_defects or 0)
+    except (TypeError, ValueError):
+        defects = 0
+    try:
+        conf = float(max_confidence or 0.0)
+    except (TypeError, ValueError):
+        conf = 0.0
+
+    if defects >= 1 and conf >= high_threshold:
+        return "高危"
+    if defects >= 1 and conf >= mid_threshold:
+        return "中等"
+    return "轻微"

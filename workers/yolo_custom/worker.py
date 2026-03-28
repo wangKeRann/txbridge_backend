@@ -17,7 +17,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "best.pt")
 FONT_PATH = os.path.join(BASE_DIR, "simhei.ttf")
 
-PORT = 8001
+PORT = 8003
 
 try:
     model = YOLO(model=MODEL_PATH)
@@ -154,8 +154,8 @@ async def do_detect(
                     img, display_text, coords, eng_label, font_path=FONT_PATH
                 )
 
-        # 5. 判断是否属于高置信度图片
-        has_high_conf = max_confidence >= HIGH_CONF_THRESHOLD
+        # 5. 统一高危规则：存在至少1个病害，且最高置信度达到阈值
+        has_high_conf = total_defects >= 1 and max_confidence >= HIGH_CONF_THRESHOLD
 
         # 保存结果图并转 Base64
         save_dir = os.path.join(TEMP_DIR, run_name)

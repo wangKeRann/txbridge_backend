@@ -96,8 +96,8 @@ def get_review_list(cycle_id: int, status: int = 0):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        """SELECT id, cycle_id, filename, raw_path, result_path, defect_type, geom_params, severity,
-                  confidence, review_status, work_order_id, remarks, created_at
+        """SELECT id, cycle_id, filename, raw_path, result_path, defect_type, defect_counts, geom_params, severity,
+                  confidence, max_confidence, review_status, work_order_id, remarks, created_at
            FROM detection_results
            WHERE cycle_id = ? AND review_status = ?
            ORDER BY id DESC""",
@@ -109,9 +109,18 @@ def get_review_list(cycle_id: int, status: int = 0):
     items = []
     for r in rows:
         d = dict(r)
-        # --- 核心修正：补齐 /api 前缀以适配前端和 Nginx ---
-        d["raw_url"] = f"/api/uploads/{d['raw_path']}" if d.get("raw_path") else None
-        d["result_url"] = f"/api/uploads/{d['result_path']}" if d.get("result_path") else None
+        # 兼容旧数据/新数据：raw_path/result_path 可能已经是 /api/uploads/...，也可能是相对路径。
+        raw_path = d.get("raw_path")
+        res_path = d.get("result_path")
+        if raw_path:
+            d["raw_url"] = raw_path if str(raw_path).startswith("/api/uploads/") else f"/api/uploads/{raw_path}"
+        else:
+            d["raw_url"] = None
+
+        if res_path:
+            d["result_url"] = res_path if str(res_path).startswith("/api/uploads/") else f"/api/uploads/{res_path}"
+        else:
+            d["result_url"] = None
         items.append(d)
     return items
 
@@ -134,8 +143,8 @@ def update_review_status(payload: ReviewUpdate):
     # 1. 查询这些记录用于后续归档
     placeholders = ",".join(["?"] * len(payload.ids))
     cur.execute(
-        f"""SELECT id, cycle_id, filename, raw_path, result_path, defect_type, geom_params, severity,
-                   confidence, review_status, work_order_id, remarks
+        f"""SELECT id, cycle_id, filename, raw_path, result_path, defect_type, defect_counts, geom_params, severity,
+                   confidence, max_confidence, review_status, work_order_id, remarks
             FROM detection_results
             WHERE id IN ({placeholders})""",
         payload.ids,

@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 from config import MODEL_STANDARD_URL, MODEL_CUSTOM_URL
 from database import get_conn
 from services import ensure_cycle_dirs, get_cycle_path
+from services.defect_severity import is_high_risk_detection, severity_from_detection
 
 router = APIRouter(prefix="", tags=["detect"])
 
@@ -59,6 +60,7 @@ async def detect_upload(
     max_confidence = 0.0
     total_defects = 0
     defect_counts = {}
+    severity_level = "轻微"
 
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
@@ -73,12 +75,13 @@ async def detect_upload(
         body = response.json()
         image_b64 = body.get("image_base64")
         
-        # 【核心修复 2】：只有 8001 (op=2) 会返回这些统计字段
+        # 仅 8001(op=2) 会返回检测统计字段
         if op == 2:
-            has_high_conf = body.get("has_high_conf", False)
             max_confidence = float(body.get("max_confidence", 0.0))
             total_defects = body.get("total_defects", 0)
             defect_counts = body.get("defect_counts", {})
+            has_high_conf = is_high_risk_detection(total_defects, max_confidence, threshold=0.9)
+            severity_level = severity_from_detection(total_defects, max_confidence, high_threshold=0.9, mid_threshold=0.6)
         
         if not image_b64:
             raise HTTPException(status_code=500, detail="算力节点未返回结果图")
@@ -100,8 +103,8 @@ async def detect_upload(
 
     cur.execute(
         """INSERT INTO detection_results 
-           (cycle_id, filename, raw_path, result_path, op, total_defects, defect_counts, max_confidence, has_high_conf, is_secondary_processed, segment_paths, remarks)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           (cycle_id, filename, raw_path, result_path, op, total_defects, defect_counts, max_confidence, has_high_conf, is_secondary_processed, segment_paths, confidence, severity, remarks)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             cycle_id, 
             file.filename or unique_name, 
@@ -114,6 +117,8 @@ async def detect_upload(
             1 if has_high_conf else 0, 
             is_secondary,
             segment_paths_json,
+            max_confidence,
+            severity_level,
             "手动上传检测"
         )
     )
@@ -129,6 +134,7 @@ async def detect_upload(
         "op": op,
         "has_high_conf": has_high_conf,
         "max_confidence": max_confidence,
+        "severity": severity_level,
         "defect_counts": defect_counts
     }
 
@@ -138,10 +144,26 @@ def list_detection_results(cycle_id: int):
     cur = conn.cursor()
     # 确保包含了 segment_paths
     cur.execute(
-        """SELECT id, filename, raw_path, result_path, segment_paths, op, total_defects, defect_counts, max_confidence, has_high_conf, is_secondary_processed, remarks
+        """SELECT id, filename, raw_path, result_path, segment_paths, op, total_defects, defect_counts, confidence, severity, review_status, max_confidence, has_high_conf, is_secondary_processed, remarks
            FROM detection_results WHERE cycle_id = ? ORDER BY id DESC""",
         (cycle_id,),
     )
     rows = cur.fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    items = []
+    for r in rows:
+        d = dict(r)
+        # 兼容历史数据：如果 severity/confidence 当初没写入，则按统计值动态补齐
+        if not d.get("severity"):
+            try:
+                d["confidence"] = float(d.get("confidence") or d.get("max_confidence") or 0.0)
+            except (TypeError, ValueError):
+                d["confidence"] = 0.0
+            d["severity"] = severity_from_detection(
+                d.get("total_defects", 0),
+                float(d.get("max_confidence") or 0.0),
+                high_threshold=0.9,
+                mid_threshold=0.6,
+            )
+        items.append(d)
+    return items

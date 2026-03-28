@@ -33,6 +33,20 @@ def _make_order_no(project_id: int) -> str:
     return f"WO-{ts}-{project_id}-{rnd}"
 
 
+def _to_upload_url(path_value: str | None) -> str | None:
+    """将库中路径规范为可访问 URL，避免 /api/uploads 前缀重复拼接。"""
+    if not path_value:
+        return None
+    p = str(path_value).strip()
+    if not p:
+        return None
+    if p.startswith("http://") or p.startswith("https://"):
+        return p
+    if p.startswith("/api/uploads/"):
+        return p
+    return f"/api/uploads/{p.lstrip('/')}"
+
+
 @router.get("/candidates")
 def get_candidates(project_id: int, cycle_id: int):
     """可派发候选：高危(review_status=1) 且未派单(work_order_id IS NULL)"""
@@ -44,7 +58,8 @@ def get_candidates(project_id: int, cycle_id: int):
         raise HTTPException(status_code=404, detail="周期不存在或与项目不匹配")
 
     cur.execute(
-        """SELECT id, cycle_id, defect_type, geom_params, severity, raw_path, result_path, work_order_id
+        """SELECT id, cycle_id, defect_type, defect_counts, severity,
+                  confidence, max_confidence, raw_path, result_path, work_order_id
            FROM detection_results
            WHERE cycle_id = ? AND review_status = 1 AND work_order_id IS NULL
            ORDER BY id DESC""",
@@ -55,9 +70,8 @@ def get_candidates(project_id: int, cycle_id: int):
     items = []
     for r in rows:
         d = dict(r)
-        # --- 核心修正：补齐 /api 前缀 ---
-        d["raw_url"] = f"/api/uploads/{d['raw_path']}" if d.get("raw_path") else None
-        d["result_url"] = f"/api/uploads/{d['result_path']}" if d.get("result_path") else None
+        d["raw_url"] = _to_upload_url(d.get("raw_path"))
+        d["result_url"] = _to_upload_url(d.get("result_path"))
         items.append(d)
     return items
 
@@ -212,7 +226,8 @@ def get_work_order_detail(order_id: int):
         raise HTTPException(status_code=404, detail="工单不存在")
 
     cur.execute(
-        """SELECT id, defect_type, severity, geom_params, raw_path, result_path,
+        """SELECT id, defect_type, defect_counts, severity, confidence, max_confidence,
+                  geom_params, raw_path, result_path,
                   review_status, work_order_id, remarks,
                   repair_status, repair_pic_path, repair_remark, repaired_at
            FROM detection_results
@@ -226,10 +241,9 @@ def get_work_order_detail(order_id: int):
     defects = []
     for r in rows:
         d = dict(r)
-        # --- 核心修正：补齐 /api 前缀 ---
-        d["raw_url"] = f"/api/uploads/{d['raw_path']}" if d.get("raw_path") else None
-        d["result_url"] = f"/api/uploads/{d['result_path']}" if d.get("result_path") else None
-        d["repair_pic_url"] = f"/api/uploads/{d['repair_pic_path']}" if d.get("repair_pic_path") else None
+        d["raw_url"] = _to_upload_url(d.get("raw_path"))
+        d["result_url"] = _to_upload_url(d.get("result_path"))
+        d["repair_pic_url"] = _to_upload_url(d.get("repair_pic_path"))
         defects.append(d)
 
     data = dict(w)

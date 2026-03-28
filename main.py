@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 from config import UPLOADS_ROOT, MODEL_STANDARD_URL, MODEL_CUSTOM_URL
 from database import init_db, get_conn
+from services.defect_severity import is_high_risk_detection, severity_from_detection
 from routers import (
     projects_router,
     cycles_router,
@@ -79,7 +80,7 @@ app.add_middleware(
 
 
 # ==========================================
-# 核心功能 1：落库逻辑 (置信度 > 0.9 自动触发)
+# 核心功能 1：落库逻辑 (存在病害且置信度 >= 0.9 自动触发)
 # ==========================================
 def save_critical_frame_to_db(project_id: int, cycle_id: int, raw_bytes: bytes, result_b64: str, res_json: dict):
     """保存高危帧物理文件并写入 SQLite 数据库"""
@@ -105,26 +106,33 @@ def save_critical_frame_to_db(project_id: int, cycle_id: int, raw_bytes: bytes, 
     # 3. 写入数据库
     conn = get_conn()
     cur = conn.cursor()
+    total_defects = int(res_json.get("total_defects", 0) or 0)
+    max_confidence = float(res_json.get("max_confidence", 0.0) or 0.0)
+    is_high = is_high_risk_detection(total_defects, max_confidence, threshold=0.9)
+    severity_level = severity_from_detection(total_defects, max_confidence, high_threshold=0.9, mid_threshold=0.6)
+
     try:
         cur.execute("""
             INSERT INTO detection_results 
-            (cycle_id, filename, raw_path, result_path, op, total_defects, defect_counts, max_confidence, has_high_conf, is_secondary_processed, remarks)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (cycle_id, filename, raw_path, result_path, op, total_defects, defect_counts, max_confidence, has_high_conf, is_secondary_processed, confidence, severity, remarks)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             cycle_id,
             raw_filename,
             f"/api/uploads/archive_raw/{raw_filename}",
             f"/api/uploads/results_detect/{result_filename}",
             2, 
-            res_json.get("total_defects", 0),
+            total_defects,
             str(res_json.get("defect_counts", {})).replace("'", '"'),
-            res_json.get("max_confidence", 0.0),
-            1, 
+            max_confidence,
+            1 if is_high else 0,
             0, 
-            f"实时流高危抓拍 (置信度:{res_json.get('max_confidence')})"
+            max_confidence,
+            severity_level,
+            f"实时流高危抓拍 (置信度:{max_confidence})"
         ))
         conn.commit()
-        print(f"📸 [自动落库] 发现置信度 > 0.9 目标: {raw_filename}")
+        print(f"📸 [自动落库] 高危帧已入库: {raw_filename}")
     except Exception as e:
         print(f"数据库写入异常: {e}")
     finally:
@@ -167,9 +175,10 @@ async def websocket_stream_detect(websocket: WebSocket, project_id: int = 0, cyc
                     res_json = resp.json()
                     result_b64 = res_json.get("image_base64", "")
                     max_conf = float(res_json.get("max_confidence", 0.0))
+                    total_defects = int(res_json.get("total_defects", 0) or 0)
                     
-                    # 🌟 满足 > 0.9 自动落库
-                    is_high = max_conf > 0.9
+                    # 规则：存在至少 1 个病害，且最高置信度 >= 0.9
+                    is_high = is_high_risk_detection(total_defects, max_conf, threshold=0.9)
                     if is_high and cycle_id > 0:
                         save_critical_frame_to_db(project_id, cycle_id, raw_bytes, result_b64, res_json)
                     
