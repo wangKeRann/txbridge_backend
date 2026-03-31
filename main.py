@@ -241,8 +241,50 @@ def perform_secondary_segmentation():
             resp = requests.post(MODEL_CUSTOM_URL, files=files, timeout=120) 
             
             segment_paths_json = None
+            detection_items_json = None
+            total_defects_new = None
+            defect_counts_new = None
+            max_confidence_new = None
+            has_high_conf_new = None
+            has_high_conf_db = None
+            confidence_new = None
+            severity_level_new = None
             if resp.status_code == 200:
                 res_json = resp.json()
+                detection_items = res_json.get("detections", []) or []
+                if isinstance(detection_items, list) and detection_items:
+                    detection_items_json = json.dumps(detection_items, ensure_ascii=False)
+                    total_defects_new = len(detection_items)
+                    counts = {}
+                    max_conf = 0.0
+                    for it in detection_items:
+                        cls_name = (
+                            it.get("disease_type")
+                            or it.get("disease_name")
+                            or it.get("class")
+                            or "未知"
+                        )
+                        counts[cls_name] = int(counts.get(cls_name, 0)) + 1
+                        try:
+                            c = float(it.get("confidence") or 0.0)
+                            if c > max_conf:
+                                max_conf = c
+                        except (TypeError, ValueError):
+                            pass
+                    defect_counts_new = json.dumps(counts, ensure_ascii=False)
+                    max_confidence_new = max_conf
+                    has_high_conf_new = is_high_risk_detection(
+                        total_defects_new, max_confidence_new, threshold=0.9
+                    )
+                    has_high_conf_db = 1 if has_high_conf_new else 0
+                    severity_level_new = severity_from_detection(
+                        total_defects_new,
+                        max_confidence_new,
+                        high_threshold=0.9,
+                        mid_threshold=0.6,
+                    )
+                    confidence_new = max_confidence_new
+
                 seg_b64 = res_json.get("image_base64", "")
                 if seg_b64:
                     seg_filename = f"seg_{filename}"
@@ -257,9 +299,27 @@ def perform_secondary_segmentation():
             # 无论是否成功都标记为已处理，防止卡任务
             cur.execute("""
                 UPDATE detection_results 
-                SET segment_paths = ?, is_secondary_processed = 1, op = 1
+                SET segment_paths = ?,
+                    detection_items = COALESCE(?, detection_items),
+                    total_defects = COALESCE(?, total_defects),
+                    defect_counts = COALESCE(?, defect_counts),
+                    max_confidence = COALESCE(?, max_confidence),
+                    has_high_conf = COALESCE(?, has_high_conf),
+                    confidence = COALESCE(?, confidence),
+                    severity = COALESCE(?, severity),
+                    is_secondary_processed = 1, op = 1
                 WHERE id = ?
-            """, (segment_paths_json, task_id))
+            """, (
+                segment_paths_json,
+                detection_items_json,
+                total_defects_new,
+                defect_counts_new,
+                max_confidence_new,
+                    has_high_conf_db,
+                confidence_new,
+                severity_level_new,
+                task_id
+            ))
             conn.commit()
                 
         except Exception as e:

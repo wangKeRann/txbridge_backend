@@ -49,6 +49,7 @@ def init_db():
             max_confidence REAL DEFAULT 0.0,            -- 该图中所有缺陷的最高置信度
             has_high_conf INTEGER DEFAULT 0,            -- 是否包含高置信度 (1=是, 0=否)
             is_secondary_processed INTEGER DEFAULT 0,   -- 是否已进行二次分割/处理 (1=是, 0=否)
+            detection_items TEXT,                       -- 单病害明细列表(JSON字符串)
             
             -- 【原有】向后兼容或用于手动覆盖的字段
             defect_type TEXT,
@@ -100,6 +101,8 @@ def init_db():
             cur.execute("ALTER TABLE detection_results ADD COLUMN has_high_conf INTEGER DEFAULT 0")
         if "is_secondary_processed" not in dr_cols:
             cur.execute("ALTER TABLE detection_results ADD COLUMN is_secondary_processed INTEGER DEFAULT 0")
+        if "detection_items" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN detection_items TEXT")
             
     except Exception as e:
         print(f"动态更新检测结果表字段时出错: {e}")

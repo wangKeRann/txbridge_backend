@@ -19,6 +19,7 @@ FONT_PATH = os.path.join(BASE_DIR, "simhei.ttf")
 
 PORT = 8003
 
+model = None
 try:
     model = YOLO(model=MODEL_PATH)
     print(f"8001 检测模型加载成功！路径: {MODEL_PATH}")
@@ -83,6 +84,12 @@ async def do_detect(
     confidence: float = Form(0.5),
     iou: float = Form(0.45),
 ):
+    if model is None:
+        raise HTTPException(
+            status_code=500,
+            detail=f"模型未初始化，请检查权重文件是否存在且可读取: {MODEL_PATH}",
+        )
+
     temp_filename = f"{uuid.uuid4().hex}.jpg"
     temp_path = os.path.join(TEMP_DIR, temp_filename)
 

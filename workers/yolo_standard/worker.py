@@ -8,6 +8,13 @@ from ultralytics import YOLO
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from collections import deque
+
+try:
+    # 可选依赖：如果装了 scikit-image，就用它的 skeletonize
+    from skimage.morphology import skeletonize as _skimage_skeletonize
+except Exception:
+    _skimage_skeletonize = None
 
 app = FastAPI(title="YOLO Custom Inference Worker (8002)")
 
@@ -49,6 +56,110 @@ color_map = {
     "efflorescence": (190, 180, 50),
     "spalling": (60, 130, 240),
 }
+
+CN_CLASS_NAMES = ["裂缝", "泛碱", "剥落"]
+
+# 先按默认参数计算，后续可改为接口入参
+CAMERA_PARAMS = {
+    "focal_length_mm": 85.0,
+    "distance_mm": 2000.0,
+    "sensor_width_mm": 100.0,
+    "image_width_px": 1920,
+}
+
+
+def calculate_isd(camera_params):
+    f = camera_params["focal_length_mm"]
+    d = camera_params["distance_mm"]
+    s = camera_params["sensor_width_mm"]
+    w = camera_params["image_width_px"]
+    return (s * d) / (w * f)
+
+
+def skeletonize_cv(mask: np.ndarray) -> np.ndarray:
+    """
+    OpenCV 形态学“骨架提取”兜底方案（避免强依赖 scikit-image）。
+
+    返回值是 bool 类型的骨架图。
+    """
+    # 输入 mask 期望为 bool；转 uint8 后做形态学
+    img = (mask.astype(np.uint8) * 255)
+    skel = np.zeros(img.shape, np.uint8)
+    element = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+
+    while True:
+        eroded = cv2.erode(img, element)
+        if cv2.countNonZero(eroded) == 0:
+            break
+        temp = cv2.dilate(eroded, element)
+        temp = cv2.subtract(img, temp)
+        skel = cv2.bitwise_or(skel, temp)
+        img = eroded
+
+    return skel.astype(bool)
+
+
+def skeletonize_mask(mask: np.ndarray) -> np.ndarray:
+    if _skimage_skeletonize is not None:
+        return _skimage_skeletonize(mask)
+    return skeletonize_cv(mask)
+
+
+def calculate_skeleton_length(skeleton):
+    coords = np.column_stack(np.where(skeleton))
+    if len(coords) < 2:
+        return 0.0
+    visited, total_length = set(), 0.0
+    start, q = tuple(coords[0]), deque([tuple(coords[0])])
+    visited.add(start)
+    while q:
+        y, x = q.popleft()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                ny, nx = y + dy, x + dx
+                if (ny, nx) in visited:
+                    continue
+                if 0 <= ny < skeleton.shape[0] and 0 <= nx < skeleton.shape[1] and skeleton[ny, nx]:
+                    total_length += float(np.sqrt(dy ** 2 + dx ** 2))
+                    visited.add((ny, nx))
+                    q.append((ny, nx))
+    return total_length
+
+
+def calculate_crack_max_width(skeleton, mask):
+    dist_transform = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    skeleton_dist = dist_transform[skeleton]
+    return float(np.max(skeleton_dist) * 2) if len(skeleton_dist) > 0 else 0.0
+
+
+def determine_disease_level(cls_name, length_m=None, width_mm=None, area_m2=None):
+    if cls_name == "裂缝":
+        if length_m is None or width_mm is None:
+            return "未知"
+        if length_m >= 1 or width_mm >= 0.2:
+            return "高危"
+        if (0.3 <= length_m < 1) or (0.1 <= width_mm < 0.2):
+            return "中等"
+        return "轻微"
+    if cls_name == "泛碱":
+        if area_m2 is None:
+            return "未知"
+        if area_m2 >= 0.2:
+            return "高危"
+        if 0.05 <= area_m2 < 0.2:
+            return "中等"
+        return "轻微"
+    if cls_name == "剥落":
+        if area_m2 is None:
+            return "未知"
+        if area_m2 >= 0.1:
+            return "高危"
+        if 0.02 <= area_m2 < 0.1:
+            return "中等"
+        return "轻微"
+    return "未知"
 
 def _draw_chinese_label(
     img_bgr: np.ndarray,
@@ -138,18 +249,69 @@ async def do_segment(
         cv2.imwrite(result_image_path, img)
 
         detections = []
+        isd_mm_per_px = calculate_isd(CAMERA_PARAMS)
+        cls_counter = {"裂缝": 1, "泛碱": 1, "剥落": 1}
+        orig_h, orig_w = result0.orig_img.shape[:2]
+        orig_masks = None
+        if getattr(result0, "masks", None) is not None:
+            mask_data = result0.masks.data.cpu().numpy()
+            if mask_data.shape[1] != orig_h or mask_data.shape[2] != orig_w:
+                mask_data = [
+                    cv2.resize(m, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST)
+                    for m in mask_data
+                ]
+            orig_masks = np.array(mask_data).astype(bool)
+
         if getattr(result0, "boxes", None) is not None:
-            for b in result0.boxes:
+            for idx, b in enumerate(result0.boxes):
                 cls_id = int(b.cls[0].item())
                 eng_label = result0.names.get(cls_id, str(cls_id))
+                zh_label = label_map.get(str(eng_label).lower(), str(eng_label))
                 conf_v = float(b.conf[0].item()) if getattr(b, "conf", None) is not None else None
-                detections.append({"class": str(eng_label), "confidence": conf_v})
+                disease_num = cls_counter.get(zh_label, 1)
+                disease_name = f"{disease_num}{zh_label}"
+
+                geometry = {}
+                geometry_text = ""
+                level = "未知"
+                if orig_masks is not None and idx < len(orig_masks):
+                    mask = orig_masks[idx]
+                    if zh_label == "裂缝":
+                        skeleton = skeletonize_mask(mask)
+                        length_m = (calculate_skeleton_length(skeleton) * isd_mm_per_px) / 1000.0
+                        width_mm = calculate_crack_max_width(skeleton, mask) * isd_mm_per_px
+                        level = determine_disease_level(zh_label, length_m=length_m, width_mm=width_mm)
+                        geometry = {"length_m": round(length_m, 4), "width_mm": round(width_mm, 4)}
+                        geometry_text = f"长:{length_m:.2f}m; 宽:{width_mm:.1f}mm"
+                    elif zh_label in ("泛碱", "剥落"):
+                        area_m2 = float(np.count_nonzero(mask) * (isd_mm_per_px / 1000.0) ** 2)
+                        level = determine_disease_level(zh_label, area_m2=area_m2)
+                        geometry = {"area_m2": round(area_m2, 6)}
+                        geometry_text = f"面积:{area_m2:.4f}m²"
+
+                detections.append(
+                    {
+                        "disease_no": disease_num,
+                        "disease_name": disease_name,
+                        "disease_type": zh_label,
+                        "risk_level": level,
+                        "geometry_params": geometry,
+                        "geometry_text": geometry_text,
+                        "confidence": conf_v,
+                    }
+                )
+                cls_counter[zh_label] = disease_num + 1
         
         with open(result_image_path, "rb") as f:
             image_b64 = base64.b64encode(f.read()).decode("utf-8")
         
         return JSONResponse(
-            content={"image_base64": image_b64, "detections": detections}
+            content={
+                "image_base64": image_b64,
+                "camera_params": CAMERA_PARAMS,
+                "isd_mm_per_px": isd_mm_per_px,
+                "detections": detections,
+            }
         )
     finally:
         if os.path.exists(temp_path):

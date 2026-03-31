@@ -61,6 +61,7 @@ async def detect_upload(
     total_defects = 0
     defect_counts = {}
     severity_level = "轻微"
+    detection_items = []
 
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
@@ -80,8 +81,35 @@ async def detect_upload(
             max_confidence = float(body.get("max_confidence", 0.0))
             total_defects = body.get("total_defects", 0)
             defect_counts = body.get("defect_counts", {})
+            detection_items = body.get("detections", []) or []
             has_high_conf = is_high_risk_detection(total_defects, max_confidence, threshold=0.9)
             severity_level = severity_from_detection(total_defects, max_confidence, high_threshold=0.9, mid_threshold=0.6)
+        else:
+            # 8002 分割接口返回的明细（包含风险等级/几何参数）
+            detection_items = body.get("detections", []) or []
+            if detection_items:
+                total_defects = len(detection_items)
+                # 兼容 worker 里 disease_type / chinese_class / class 三种字段
+                counts = {}
+                max_conf = 0.0
+                for it in detection_items:
+                    cls_name = (
+                        it.get("disease_type")
+                        or it.get("chinese_class")
+                        or it.get("class")
+                        or "未知"
+                    )
+                    counts[cls_name] = int(counts.get(cls_name, 0)) + 1
+                    try:
+                        c = float(it.get("confidence") or 0.0)
+                        if c > max_conf:
+                            max_conf = c
+                    except (TypeError, ValueError):
+                        pass
+                defect_counts = counts
+                max_confidence = max_conf
+                has_high_conf = is_high_risk_detection(total_defects, max_confidence, threshold=0.9)
+                severity_level = severity_from_detection(total_defects, max_confidence, high_threshold=0.9, mid_threshold=0.6)
         
         if not image_b64:
             raise HTTPException(status_code=500, detail="算力节点未返回结果图")
@@ -103,8 +131,8 @@ async def detect_upload(
 
     cur.execute(
         """INSERT INTO detection_results 
-           (cycle_id, filename, raw_path, result_path, op, total_defects, defect_counts, max_confidence, has_high_conf, is_secondary_processed, segment_paths, confidence, severity, remarks)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           (cycle_id, filename, raw_path, result_path, op, total_defects, defect_counts, max_confidence, has_high_conf, is_secondary_processed, segment_paths, detection_items, confidence, severity, remarks)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             cycle_id, 
             file.filename or unique_name, 
@@ -117,6 +145,7 @@ async def detect_upload(
             1 if has_high_conf else 0, 
             is_secondary,
             segment_paths_json,
+            json.dumps(detection_items, ensure_ascii=False),
             max_confidence,
             severity_level,
             "手动上传检测"
@@ -135,7 +164,8 @@ async def detect_upload(
         "has_high_conf": has_high_conf,
         "max_confidence": max_confidence,
         "severity": severity_level,
-        "defect_counts": defect_counts
+        "defect_counts": defect_counts,
+        "detections": detection_items,
     }
 
 @router.get("/detection-results", response_model=list)
@@ -144,7 +174,9 @@ def list_detection_results(cycle_id: int):
     cur = conn.cursor()
     # 确保包含了 segment_paths
     cur.execute(
-        """SELECT id, filename, raw_path, result_path, segment_paths, op, total_defects, defect_counts, confidence, severity, review_status, max_confidence, has_high_conf, is_secondary_processed, remarks
+        """SELECT id, filename, raw_path, result_path, segment_paths, op, total_defects, defect_counts, detection_items, confidence, severity, review_status,
+                  work_order_id,
+                  max_confidence, has_high_conf, is_secondary_processed, remarks
            FROM detection_results WHERE cycle_id = ? ORDER BY id DESC""",
         (cycle_id,),
     )
@@ -165,5 +197,51 @@ def list_detection_results(cycle_id: int):
                 high_threshold=0.9,
                 mid_threshold=0.6,
             )
-        items.append(d)
+        # 一病害一行：优先使用 detection_items 展开
+        det_items = d.get("detection_items")
+        parsed_det_items = []
+        if isinstance(det_items, str) and det_items.strip():
+            try:
+                parsed_det_items = json.loads(det_items)
+            except Exception:
+                parsed_det_items = []
+        elif isinstance(det_items, list):
+            parsed_det_items = det_items
+
+        if isinstance(parsed_det_items, list) and parsed_det_items:
+            per_type_counter = {}
+            for idx, it in enumerate(parsed_det_items, start=1):
+                cls_name = (
+                    it.get("disease_type")
+                    or it.get("chinese_class")
+                    or it.get("class")
+                    or "未知"
+                )
+                per_type_counter[cls_name] = per_type_counter.get(cls_name, 0) + 1
+                disease_no = it.get("disease_no") or per_type_counter[cls_name]
+                disease_name = it.get("disease_name") or f"{disease_no}{cls_name}"
+                conf_v = it.get("confidence")
+                try:
+                    conf_float = float(conf_v) if conf_v is not None else 0.0
+                except (TypeError, ValueError):
+                    conf_float = 0.0
+
+                geom_text = it.get("geometry_text")
+                if not geom_text and it.get("geometry_params"):
+                    geom_text = json.dumps(it.get("geometry_params"), ensure_ascii=False)
+
+                row = dict(d)
+                row["disease_no"] = disease_no
+                row["disease_name"] = disease_name
+                row["disease_type"] = cls_name
+                row["risk_level"] = it.get("risk_level") or row.get("severity") or "未知"
+                row["geometry_text"] = geom_text or ""
+                row["confidence"] = conf_float
+                row["max_confidence"] = conf_float
+                row["defect_counts"] = {cls_name: 1}
+                row["remarks"] = row.get("remarks") or ""
+                items.append(row)
+        else:
+            # 兼容历史记录：仍按一图一行返回
+            items.append(d)
     return items

@@ -1,64 +1,77 @@
-"""
-无人机 RTMP 抽帧服务 - 稳健平衡版
-目标：3-4秒延迟，低 CPU 占用，高稳定性
-运行：python3 capture_stream.py
-"""
 import os
 import cv2
 import time
+import uuid
 from pathlib import Path
-from config import UPLOADS_ROOT
 
-# 建议先用 127.0.0.1，如果连不上再换成公网 IP
-RTMP_URL = "rtmp://127.0.0.1:1935/live/bridge"
+# 屏蔽烦人的 OpenCV 内部警告日志
+os.environ["OPENCV_LOG_LEVEL"] = "FATAL"
+
+# --- 配置 ---
+RTMP_URL = "rtmp://47.110.239.162:1935/live/bridge"
+SAVE_DIR = Path("/www/wwwroot/bridge_api/cloud_api/uploads/raw")
+FRAME_INTERVAL = 0.5  # 抽帧间隔 (0.5秒 = 2 FPS)
 
 def start_capture():
-    # 确保目录存在
-    raw_dir = UPLOADS_ROOT / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    final_path = str(raw_dir / "latest.jpg")
-    temp_path = str(raw_dir / "temp_latest.jpg")
-
-    print(f"📡 [稳健模式] 启动监听: {RTMP_URL}")
+    # 确保目录存在且权限正确
+    SAVE_DIR.mkdir(parents=True, exist_ok=True)
+    final_path = str(SAVE_DIR / "latest.jpg")
     
+    print(f"🚀 [稳定版] 抽帧服务启动中...")
+    print(f"📡 监听地址: {RTMP_URL}")
+
     while True:
-        # 使用最标准的方式打开流
-        cap = cv2.VideoCapture(RTMP_URL)
-        
+        # 使用 FFMPEG 后端打开，并设置连接超时
+        cap = cv2.VideoCapture(RTMP_URL, cv2.CAP_FFMPEG)
+        # 核心：设置缓冲区为1，降低积压导致的延迟
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
         if not cap.isOpened():
-            print("⏳ 未检测到推流信号，5秒后重试...")
+            print("⏳ 信号未就绪，等待推流中 (5s)...")
             time.sleep(5)
             continue
 
         print("✅ 视频流已连接，正在稳定抽帧...")
-        
         last_save_time = 0
         
         while True:
-            ret, frame = cap.read()
-            
-            if not ret:
-                print("⚠️ 信号中断或流结束，尝试重连...")
+            # 1. grab() 只抓取不解码，极大地节省 CPU
+            if not cap.grab():
+                print("⚠️ 流信号中断，准备重连...")
                 break
-            
+                
             curr_time = time.time()
             
-            # 🌟 每 0.2 秒保存一张图 (即 5 FPS)
-            # 这样既能保证检测灵敏度，又不会产生巨大的延迟积压
-            if curr_time - last_save_time >= 0.2:
+            # 2. 到达间隔点才执行 retrieve() 真正解码图像
+            if curr_time - last_save_time >= FRAME_INTERVAL:
+                ret, frame = cap.retrieve()
+                if not ret: break
+                
+                # 3. 采用唯一的临时文件名，彻底解决 os.replace 报错
+                temp_name = f"tmp_{uuid.uuid4().hex[:6]}.jpg"
+                temp_path = str(SAVE_DIR / temp_name)
+                
                 try:
-                    # 降低质量到 75，减小硬盘负担
-                    cv2.imwrite(temp_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-                    os.replace(temp_path, final_path)
-                    last_save_time = curr_time
-                except Exception as e:
-                    print(f"❌ 写入磁盘失败: {e}")
+                    # 写入图片，质量设为 75 (平衡体积与清晰度)
+                    success = cv2.imwrite(temp_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                    if success:
+                        os.replace(temp_path, final_path)
+                        last_save_time = curr_time
+                except Exception:
+                    # 即使写入偶尔失败也跳过，不中断程序
+                    if os.path.exists(temp_path):
+                        try: os.remove(temp_path)
+                        except: pass
+            
+            # 给 CPU 留 1ms 喘息
+            time.sleep(0.001)
 
         cap.release()
-        time.sleep(2) # 连不上了歇 2 秒再试
+        print("🔄 正在尝试重新建立连接...")
+        time.sleep(2)
 
 if __name__ == "__main__":
     try:
         start_capture()
     except KeyboardInterrupt:
-        print("\n👋 已手动停止服务。")
+        print("\n👋 服务已手动停止。")

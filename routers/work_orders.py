@@ -1,5 +1,6 @@
 """维修工单派发 API"""
 
+import json
 import random
 from datetime import datetime
 
@@ -47,6 +48,148 @@ def _to_upload_url(path_value: str | None) -> str | None:
     return f"/api/uploads/{p.lstrip('/')}"
 
 
+def _parse_json_maybe(value):
+    """兼容 DB 中 JSON 字符串/对象，统一转为 Python 对象。"""
+    if value is None:
+        return None
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, str):
+        txt = value.strip()
+        if not txt:
+            return None
+        try:
+            return json.loads(txt)
+        except Exception:
+            return None
+    return None
+
+
+def _extract_geometry_fields(record: dict) -> tuple[str, object]:
+    """从记录中提取 geometry_text / geometry_params，兼容历史字段。"""
+    geom_params = _parse_json_maybe(record.get("geom_params"))
+    geometry_text = ""
+
+    if geom_params is not None:
+        try:
+            geometry_text = json.dumps(geom_params, ensure_ascii=False)
+        except Exception:
+            geometry_text = str(record.get("geom_params") or "")
+
+    det_items = _parse_json_maybe(record.get("detection_items"))
+    if isinstance(det_items, list) and det_items:
+        first = det_items[0] if isinstance(det_items[0], dict) else None
+        if first:
+            if first.get("geometry_params") is not None:
+                geom_params = first.get("geometry_params")
+            if first.get("geometry_text"):
+                geometry_text = str(first.get("geometry_text"))
+            elif not geometry_text and first.get("geometry_params") is not None:
+                try:
+                    geometry_text = json.dumps(first.get("geometry_params"), ensure_ascii=False)
+                except Exception:
+                    geometry_text = str(first.get("geometry_params"))
+
+    return geometry_text, geom_params
+
+
+def _extract_risk_level(record: dict) -> str:
+    """提取前端展示用的 risk_level（兼容从 detection_items 或 severity 兜底）。"""
+    det_items = _parse_json_maybe(record.get("detection_items"))
+    if isinstance(det_items, list) and det_items:
+        first = det_items[0] if isinstance(det_items[0], dict) else None
+        if first:
+            rl = first.get("risk_level")
+            if rl:
+                return str(rl)
+
+    sev = record.get("severity")
+    if sev:
+        return str(sev)
+    return ""
+
+
+def _expand_defects_by_detection_items(record: dict) -> list[dict]:
+    """
+    把 detection_results 的 detection_items 展开为“一病害一行”结构。
+    与 routers/detect.py 的 /detection-results 展开策略保持一致。
+    """
+    det_items = _parse_json_maybe(record.get("detection_items"))
+    review_status = int(record.get("review_status") or 0)
+    force_high = review_status == 1
+
+    # 兼容：detection_items 为空/损坏时仍返回一行
+    if not isinstance(det_items, list) or not det_items:
+        geometry_text, geometry_params = _extract_geometry_fields(record)
+        record["geometry_text"] = geometry_text
+        record["geometry_params"] = geometry_params
+        record["risk_level"] = "高危" if force_high else _extract_risk_level(record)
+        if force_high:
+            record["severity"] = record["risk_level"]
+        return [record]
+
+    per_type_counter: dict[str, int] = {}
+    expanded: list[dict] = []
+    for idx, it in enumerate(det_items, start=1):
+        if not isinstance(it, dict):
+            continue
+
+        cls_name = (
+            it.get("disease_type")
+            or it.get("chinese_class")
+            or it.get("class")
+            or "未知"
+        )
+        per_type_counter[cls_name] = per_type_counter.get(cls_name, 0) + 1
+        disease_no = it.get("disease_no") or per_type_counter[cls_name]
+        disease_name = it.get("disease_name") or f"{disease_no}{cls_name}"
+
+        conf_v = it.get("confidence")
+        try:
+            conf_float = float(conf_v) if conf_v is not None else 0.0
+        except (TypeError, ValueError):
+            conf_float = 0.0
+
+        geom_params = it.get("geometry_params")
+        # 兼容 DB/上游把 geometry_params 以字符串形式存储
+        if isinstance(geom_params, str):
+            geom_params_parsed = _parse_json_maybe(geom_params)
+            if geom_params_parsed is not None:
+                geom_params = geom_params_parsed
+
+        geom_text = it.get("geometry_text")
+        if not geom_text and geom_params is not None:
+            try:
+                geom_text = json.dumps(geom_params, ensure_ascii=False)
+            except Exception:
+                geom_text = str(geom_params)
+
+        risk_level = it.get("risk_level") or record.get("severity") or "未知"
+        risk_level = "高危" if force_high else str(risk_level)
+
+        row = dict(record)
+        row["disease_no"] = disease_no
+        row["disease_name"] = disease_name
+        row["disease_type"] = cls_name
+
+        # 与前端展示对齐
+        row["risk_level"] = risk_level
+        if force_high:
+            row["severity"] = row["risk_level"]
+
+        row["geometry_text"] = geom_text or ""
+        row["geometry_params"] = geom_params
+        row["confidence"] = conf_float
+        row["max_confidence"] = conf_float
+        row["defect_type"] = cls_name
+        row["defect_counts"] = {cls_name: 1}
+        row["remarks"] = row.get("remarks") or ""
+
+        expanded.append(row)
+
+    return expanded
+
+
 @router.get("/candidates")
 def get_candidates(project_id: int, cycle_id: int):
     """可派发候选：高危(review_status=1) 且未派单(work_order_id IS NULL)"""
@@ -59,9 +202,12 @@ def get_candidates(project_id: int, cycle_id: int):
 
     cur.execute(
         """SELECT id, cycle_id, defect_type, defect_counts, severity,
-                  confidence, max_confidence, raw_path, result_path, work_order_id
+                  confidence, max_confidence, raw_path, result_path, work_order_id,
+                  review_status,
+                  geom_params, detection_items
            FROM detection_results
            WHERE cycle_id = ? AND review_status = 1 AND work_order_id IS NULL
+             AND is_secondary_processed = 1
            ORDER BY id DESC""",
         (cycle_id,),
     )
@@ -72,7 +218,8 @@ def get_candidates(project_id: int, cycle_id: int):
         d = dict(r)
         d["raw_url"] = _to_upload_url(d.get("raw_path"))
         d["result_url"] = _to_upload_url(d.get("result_path"))
-        items.append(d)
+        # 以“病害”为粒度展开：一病害一行
+        items.extend(_expand_defects_by_detection_items(d))
     return items
 
 
@@ -228,6 +375,7 @@ def get_work_order_detail(order_id: int):
     cur.execute(
         """SELECT id, defect_type, defect_counts, severity, confidence, max_confidence,
                   geom_params, raw_path, result_path,
+                  detection_items,
                   review_status, work_order_id, remarks,
                   repair_status, repair_pic_path, repair_remark, repaired_at
            FROM detection_results
@@ -238,13 +386,14 @@ def get_work_order_detail(order_id: int):
     rows = cur.fetchall()
     conn.close()
 
-    defects = []
+    defects: list[dict] = []
     for r in rows:
         d = dict(r)
         d["raw_url"] = _to_upload_url(d.get("raw_path"))
         d["result_url"] = _to_upload_url(d.get("result_path"))
         d["repair_pic_url"] = _to_upload_url(d.get("repair_pic_path"))
-        defects.append(d)
+        # 以“病害”为粒度展开：一病害一行
+        defects.extend(_expand_defects_by_detection_items(d))
 
     data = dict(w)
     data["defects"] = defects
