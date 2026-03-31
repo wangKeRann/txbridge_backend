@@ -18,12 +18,10 @@ except Exception:
 
 app = FastAPI(title="YOLO Custom Inference Worker (8002)")
 
-# 核心修改：增加 /api 前缀路由
 router = APIRouter(prefix="/api", tags=["inference"])
 
 # 标准模型权重路径
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# 8002 对应的权重文件名
 MODEL_PATH = os.path.join(BASE_DIR, "best_standard.pt")
 
 # 中文字体路径
@@ -32,7 +30,6 @@ if not os.path.isfile(FONT_PATH):
     _win_font = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "Fonts", "msyh.ttc")
     FONT_PATH = _win_font if os.path.isfile(_win_font) else None
 
-# 核心修改：端口对齐为 8002
 PORT = 8002
 
 try:
@@ -51,15 +48,14 @@ label_map = {
     "spalling": "剥落",
 }
 
+# 颜色映射 (B, G, R)
 color_map = {
     "crack": (60, 40, 220),
     "efflorescence": (190, 180, 50),
     "spalling": (60, 130, 240),
 }
 
-CN_CLASS_NAMES = ["裂缝", "泛碱", "剥落"]
-
-# 先按默认参数计算，后续可改为接口入参
+# 相机参数 (计算 ISD)
 CAMERA_PARAMS = {
     "focal_length_mm": 85.0,
     "distance_mm": 2000.0,
@@ -77,16 +73,9 @@ def calculate_isd(camera_params):
 
 
 def skeletonize_cv(mask: np.ndarray) -> np.ndarray:
-    """
-    OpenCV 形态学“骨架提取”兜底方案（避免强依赖 scikit-image）。
-
-    返回值是 bool 类型的骨架图。
-    """
-    # 输入 mask 期望为 bool；转 uint8 后做形态学
     img = (mask.astype(np.uint8) * 255)
     skel = np.zeros(img.shape, np.uint8)
     element = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
-
     while True:
         eroded = cv2.erode(img, element)
         if cv2.countNonZero(eroded) == 0:
@@ -95,7 +84,6 @@ def skeletonize_cv(mask: np.ndarray) -> np.ndarray:
         temp = cv2.subtract(img, temp)
         skel = cv2.bitwise_or(skel, temp)
         img = eroded
-
     return skel.astype(bool)
 
 
@@ -161,44 +149,42 @@ def determine_disease_level(cls_name, length_m=None, width_mm=None, area_m2=None
         return "轻微"
     return "未知"
 
+
 def _draw_chinese_label(
-    img_bgr: np.ndarray,
-    text: str,
-    box_xyxy,
-    category_eng: str,
-    *,
-    font_path: str,
-    font_size: int = 24,
-    line_width: int = 2,
+    img_bgr: np.ndarray, text: str, box_xyxy, category_eng: str, *, font_path: str, font_size: int = 24, line_width: int = 2
 ) -> np.ndarray:
     x1, y1, x2, y2 = [int(v) for v in box_xyxy]
     box_color = color_map.get(str(category_eng).lower(), (128, 128, 128))
     text_color = (255, 255, 255)
+    
     cv2.rectangle(img_bgr, (x1, y1), (x2, y2), box_color, line_width)
     cv2_im = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
     pil_im = Image.fromarray(cv2_im)
     draw = ImageDraw.Draw(pil_im)
+    
     try:
         font = ImageFont.truetype(font_path, font_size, encoding="utf-8")
     except OSError:
         return img_bgr
+        
     left, top, right, bottom = font.getbbox(text)
     text_w = right - left
     text_h = (bottom - top) + 6
     rgb_box_color = box_color[::-1]
     text_bg_y1 = max(0, y1 - text_h)
+    
     draw.rectangle([x1, text_bg_y1, x1 + text_w, text_bg_y1 + text_h], fill=rgb_box_color)
     draw.text((x1, text_bg_y1), text, fill=text_color, font=font)
+    
     return cv2.cvtColor(np.array(pil_im), cv2.COLOR_RGB2BGR)
 
-# 核心修改：路径设为 /segment，最终访问路径为 /api/segment
+
 @router.post("/segment")
 async def do_segment(
     file: UploadFile = File(...),
     confidence: float = Form(0.5),
     iou: float = Form(0.45),
 ):
-    """接收云端主后端发来的原图，使用标准 YOLO 模型做分割，并返回结果图（中文标签）。"""
     temp_filename = f"{uuid.uuid4().hex}.jpg"
     temp_path = os.path.join(TEMP_DIR, temp_filename)
     
@@ -206,6 +192,7 @@ async def do_segment(
         shutil.copyfileobj(file.file, buffer)
     
     run_name = f"run_{uuid.uuid4().hex}"
+    
     try:
         results = model.predict(
             source=temp_path,
@@ -216,54 +203,36 @@ async def do_segment(
             project=TEMP_DIR,
             name=run_name,
         )
+        
         if not results:
             raise HTTPException(status_code=500, detail="模型未返回结果")
+            
         result0 = results[0]
         
-        if FONT_PATH:
-            try:
-                img = result0.plot(labels=False)
-            except TypeError:
-                img = result0.plot()
-        else:
-            try:
-                img = result0.plot(labels=True)
-            except TypeError:
-                img = result0.plot()
-
-        if FONT_PATH and getattr(result0, "boxes", None) is not None and len(result0.boxes) > 0:
-            for b in result0.boxes:
-                coords = b.xyxy[0].tolist()
-                cls_id = int(b.cls[0].item())
-                conf_v = float(b.conf[0].item()) if getattr(b, "conf", None) is not None else None
-                eng_label = result0.names.get(cls_id, str(cls_id))
-                chn_label = label_map.get(str(eng_label).lower(), eng_label)
-                display_text = f"{chn_label} {conf_v:.2f}" if conf_v is not None else f"{chn_label}"
-                img = _draw_chinese_label(
-                    img, display_text, coords, eng_label, font_path=FONT_PATH
-                )
-        
-        save_dir = os.path.join(TEMP_DIR, run_name)
-        os.makedirs(save_dir, exist_ok=True)
-        result_image_path = os.path.join(save_dir, temp_filename)
-        cv2.imwrite(result_image_path, img)
+        # 兜底：获取一张包含所有病害的全景图
+        try:
+            overall_img = result0.plot(labels=False) if FONT_PATH else result0.plot()
+        except TypeError:
+            overall_img = result0.plot()
 
         detections = []
         isd_mm_per_px = calculate_isd(CAMERA_PARAMS)
         cls_counter = {"裂缝": 1, "泛碱": 1, "剥落": 1}
+        
         orig_h, orig_w = result0.orig_img.shape[:2]
         orig_masks = None
+        
+        # 预处理所有的 masks，使其与原图大小一致
         if getattr(result0, "masks", None) is not None:
             mask_data = result0.masks.data.cpu().numpy()
             if mask_data.shape[1] != orig_h or mask_data.shape[2] != orig_w:
-                mask_data = [
-                    cv2.resize(m, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST)
-                    for m in mask_data
-                ]
+                mask_data = [cv2.resize(m, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST) for m in mask_data]
             orig_masks = np.array(mask_data).astype(bool)
 
+        # ================= 核心处理循环 =================
         if getattr(result0, "boxes", None) is not None:
             for idx, b in enumerate(result0.boxes):
+                # 1. 解析基础信息
                 cls_id = int(b.cls[0].item())
                 eng_label = result0.names.get(cls_id, str(cls_id))
                 zh_label = label_map.get(str(eng_label).lower(), str(eng_label))
@@ -274,8 +243,18 @@ async def do_segment(
                 geometry = {}
                 geometry_text = ""
                 level = "未知"
+                
+                # 2. 【核心】：复印一张干净的原图画布，专门留给这一个病害！
+                single_clean_img = result0.orig_img.copy()
+                color_bgr = color_map.get(str(eng_label).lower(), (0, 0, 255))
+
+                # 3. 计算参数，并在干净画布上画出它的专属 Mask
                 if orig_masks is not None and idx < len(orig_masks):
                     mask = orig_masks[idx]
+                    
+                    # 仅把当前病害的像素点变色 (Alpha 融合)
+                    single_clean_img[mask] = single_clean_img[mask] * 0.5 + np.array(color_bgr) * 0.5
+
                     if zh_label == "裂缝":
                         skeleton = skeletonize_mask(mask)
                         length_m = (calculate_skeleton_length(skeleton) * isd_mm_per_px) / 1000.0
@@ -289,6 +268,24 @@ async def do_segment(
                         geometry = {"area_m2": round(area_m2, 6)}
                         geometry_text = f"面积:{area_m2:.4f}m²"
 
+                # 4. 在这专属图上画它的专属边框和文字
+                x1, y1, x2, y2 = [int(v) for v in b.xyxy[0].tolist()]
+                display_text = f"{disease_name} | {level} | {geometry_text}"
+                
+                single_clean_img = _draw_chinese_label(
+                    single_clean_img, display_text, [x1, y1, x2, y2], eng_label, font_path=FONT_PATH
+                )
+                
+                # 给全景图（兜底用）也画上同样的标签，保持风格一致
+                overall_img = _draw_chinese_label(
+                    overall_img, display_text, [x1, y1, x2, y2], eng_label, font_path=FONT_PATH
+                )
+
+                # 5. 【核心】：把这张专属于该病害的图片，编码成 Base64 字符串
+                _, single_buffer = cv2.imencode('.jpg', single_clean_img)
+                single_b64 = base64.b64encode(single_buffer).decode('utf-8')
+
+                # 6. 把所有信息（包含专属图的 Base64）塞进字典
                 detections.append(
                     {
                         "disease_no": disease_num,
@@ -298,26 +295,29 @@ async def do_segment(
                         "geometry_params": geometry,
                         "geometry_text": geometry_text,
                         "confidence": conf_v,
+                        "single_image_base64": single_b64, # 这里！携带了它独一无二的截图
                     }
                 )
                 cls_counter[zh_label] = disease_num + 1
-        
-        with open(result_image_path, "rb") as f:
-            image_b64 = base64.b64encode(f.read()).decode("utf-8")
-        
+        # ================= 循环结束 =================
+
+        # 把全景图也转成 Base64 返回，以防主后端还有别的地方需要看整体
+        _, overall_buffer = cv2.imencode('.jpg', overall_img)
+        overall_b64 = base64.b64encode(overall_buffer).decode('utf-8')
+
         return JSONResponse(
             content={
-                "image_base64": image_b64,
+                "image_base64": overall_b64,     # 全景图 (兜底)
                 "camera_params": CAMERA_PARAMS,
                 "isd_mm_per_px": isd_mm_per_px,
-                "detections": detections,
+                "detections": detections,        # 每个病害详情 + 专属单图 Base64
             }
         )
+        
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
 
-# 将 router 挂载到 app 上
 app.include_router(router)
 
 if __name__ == "__main__":

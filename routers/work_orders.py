@@ -5,12 +5,23 @@ import random
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
 from database import get_conn
-from models import WorkOrderCreate, WorkOrderStatusUpdate
+from models import WorkOrderStatusUpdate
 
 router = APIRouter(prefix="/work-orders", tags=["work-orders"])
 
+# ================= 核心修改 1：重写接收模型 =================
+# 原来的模型可能只接收整数 ID，现在我们需要接收像 "5_0" 这样的复合字符串 ID (DB_ID + 内部索引)
+class WorkOrderCreateCustom(BaseModel):
+    project_id: int
+    cycle_id: int
+    unit: str | None = None
+    deadline: str | None = None
+    remarks: str | None = None
+    defect_ids: list[str] 
+# =========================================================
 
 _STATUS_TEXT_MAP: dict[int, str] = {
     0: "待办",
@@ -20,7 +31,6 @@ _STATUS_TEXT_MAP: dict[int, str] = {
 
 
 def _status_text(status: int | None) -> str:
-    """将状态码转为中文文案，统一后端维护。"""
     try:
         n = int(status) if status is not None else 0
     except (TypeError, ValueError):
@@ -35,7 +45,6 @@ def _make_order_no(project_id: int) -> str:
 
 
 def _to_upload_url(path_value: str | None) -> str | None:
-    """将库中路径规范为可访问 URL，避免 /api/uploads 前缀重复拼接。"""
     if not path_value:
         return None
     p = str(path_value).strip()
@@ -49,7 +58,6 @@ def _to_upload_url(path_value: str | None) -> str | None:
 
 
 def _parse_json_maybe(value):
-    """兼容 DB 中 JSON 字符串/对象，统一转为 Python 对象。"""
     if value is None:
         return None
     if isinstance(value, (dict, list)):
@@ -66,10 +74,8 @@ def _parse_json_maybe(value):
 
 
 def _extract_geometry_fields(record: dict) -> tuple[str, object]:
-    """从记录中提取 geometry_text / geometry_params，兼容历史字段。"""
     geom_params = _parse_json_maybe(record.get("geom_params"))
     geometry_text = ""
-
     if geom_params is not None:
         try:
             geometry_text = json.dumps(geom_params, ensure_ascii=False)
@@ -89,36 +95,23 @@ def _extract_geometry_fields(record: dict) -> tuple[str, object]:
                     geometry_text = json.dumps(first.get("geometry_params"), ensure_ascii=False)
                 except Exception:
                     geometry_text = str(first.get("geometry_params"))
-
     return geometry_text, geom_params
 
 
 def _extract_risk_level(record: dict) -> str:
-    """提取前端展示用的 risk_level（兼容从 detection_items 或 severity 兜底）。"""
     det_items = _parse_json_maybe(record.get("detection_items"))
     if isinstance(det_items, list) and det_items:
         first = det_items[0] if isinstance(det_items[0], dict) else None
-        if first:
-            rl = first.get("risk_level")
-            if rl:
-                return str(rl)
-
-    sev = record.get("severity")
-    if sev:
-        return str(sev)
-    return ""
+        if first and first.get("risk_level"):
+            return str(first.get("risk_level"))
+    return str(record.get("severity") or "")
 
 
 def _expand_defects_by_detection_items(record: dict) -> list[dict]:
-    """
-    把 detection_results 的 detection_items 展开为“一病害一行”结构。
-    与 routers/detect.py 的 /detection-results 展开策略保持一致。
-    """
     det_items = _parse_json_maybe(record.get("detection_items"))
     review_status = int(record.get("review_status") or 0)
     force_high = review_status == 1
 
-    # 兼容：detection_items 为空/损坏时仍返回一行
     if not isinstance(det_items, list) or not det_items:
         geometry_text, geometry_params = _extract_geometry_fields(record)
         record["geometry_text"] = geometry_text
@@ -126,20 +119,19 @@ def _expand_defects_by_detection_items(record: dict) -> list[dict]:
         record["risk_level"] = "高危" if force_high else _extract_risk_level(record)
         if force_high:
             record["severity"] = record["risk_level"]
+        # 老数据默认虚拟 ID 为原 ID
+        record["virtual_id"] = str(record["id"])
+        record["defect_work_order_id"] = record.get("work_order_id")
         return [record]
 
     per_type_counter: dict[str, int] = {}
     expanded: list[dict] = []
-    for idx, it in enumerate(det_items, start=1):
+    
+    for idx, it in enumerate(det_items): # 从0开始，对应 JSON 数组下标
         if not isinstance(it, dict):
             continue
 
-        cls_name = (
-            it.get("disease_type")
-            or it.get("chinese_class")
-            or it.get("class")
-            or "未知"
-        )
+        cls_name = it.get("disease_type") or it.get("chinese_class") or it.get("class") or "未知"
         per_type_counter[cls_name] = per_type_counter.get(cls_name, 0) + 1
         disease_no = it.get("disease_no") or per_type_counter[cls_name]
         disease_name = it.get("disease_name") or f"{disease_no}{cls_name}"
@@ -151,7 +143,6 @@ def _expand_defects_by_detection_items(record: dict) -> list[dict]:
             conf_float = 0.0
 
         geom_params = it.get("geometry_params")
-        # 兼容 DB/上游把 geometry_params 以字符串形式存储
         if isinstance(geom_params, str):
             geom_params_parsed = _parse_json_maybe(geom_params)
             if geom_params_parsed is not None:
@@ -164,18 +155,22 @@ def _expand_defects_by_detection_items(record: dict) -> list[dict]:
             except Exception:
                 geom_text = str(geom_params)
 
-        risk_level = it.get("risk_level") or record.get("severity") or "未知"
-        risk_level = "高危" if force_high else str(risk_level)
-
         row = dict(record)
+        
+        # ================= 核心修改 2：生成独立的虚拟 ID 和派单状态 =================
+        row["virtual_id"] = f"{record['id']}_{idx}" 
+        row["defect_work_order_id"] = it.get("work_order_id") # 拿取内部专属派单记录
+        # ====================================================================
+        
         row["disease_no"] = disease_no
         row["disease_name"] = disease_name
         row["disease_type"] = cls_name
-
-        # 与前端展示对齐
-        row["risk_level"] = risk_level
-        if force_high:
-            row["severity"] = row["risk_level"]
+        
+        # ================= 核心修改 1：保留病害真实的风险等级，不搞连带责任 =================
+        real_risk = str(it.get("risk_level") or record.get("severity") or "未知")
+        row["risk_level"] = real_risk
+        row["severity"] = real_risk
+        # ===========================================================================
 
         row["geometry_text"] = geom_text or ""
         row["geometry_params"] = geom_params
@@ -192,7 +187,6 @@ def _expand_defects_by_detection_items(record: dict) -> list[dict]:
 
 @router.get("/candidates")
 def get_candidates(project_id: int, cycle_id: int):
-    """可派发候选：高危(review_status=1) 且未派单(work_order_id IS NULL)"""
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("SELECT id FROM inspection_cycles WHERE id = ? AND project_id = ?", (cycle_id, project_id))
@@ -200,32 +194,39 @@ def get_candidates(project_id: int, cycle_id: int):
         conn.close()
         raise HTTPException(status_code=404, detail="周期不存在或与项目不匹配")
 
+    # 去掉了 work_order_id IS NULL，因为我们现在要在 Python 里精细过滤
     cur.execute(
         """SELECT id, cycle_id, defect_type, defect_counts, severity,
                   confidence, max_confidence, raw_path, result_path, work_order_id,
-                  review_status,
-                  geom_params, detection_items
+                  review_status, geom_params, detection_items
            FROM detection_results
-           WHERE cycle_id = ? AND review_status = 1 AND work_order_id IS NULL
-             AND is_secondary_processed = 1
+           WHERE cycle_id = ? AND review_status = 1 AND is_secondary_processed = 1
            ORDER BY id DESC""",
         (cycle_id,),
     )
     rows = cur.fetchall()
     conn.close()
+    
     items = []
     for r in rows:
         d = dict(r)
         d["raw_url"] = _to_upload_url(d.get("raw_path"))
         d["result_url"] = _to_upload_url(d.get("result_path"))
-        # 以“病害”为粒度展开：一病害一行
-        items.extend(_expand_defects_by_detection_items(d))
+        
+        expanded = _expand_defects_by_detection_items(d)
+        for ext in expanded:
+            # 只返回没有被派单过的单个病害
+            if not ext.get("defect_work_order_id") and not d.get("work_order_id"):
+                # ================= 核心修改 2：把同图的轻微/中等病害挡在门外 =================
+                rl = ext.get("risk_level", "")
+                if "高危" in rl or "严重" in rl or "高" in rl:
+                    items.append(ext)
+                # ====================================================================
     return items
 
 
 @router.get("/prefill")
 def get_prefill(project_id: int, cycle_id: int):
-    """用于第四模块“自动生成工单”表单的自动填充信息"""
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("SELECT id, name, address, unit FROM projects WHERE id = ?", (project_id,))
@@ -239,12 +240,11 @@ def get_prefill(project_id: int, cycle_id: int):
         conn.close()
         raise HTTPException(status_code=404, detail="周期不存在或与项目不匹配")
 
-    cur.execute(
-        "SELECT COUNT(*) FROM detection_results WHERE cycle_id = ? AND review_status = 1 AND work_order_id IS NULL",
-        (cycle_id,),
-    )
+    # 这里采用快速计算，如果有性能瓶颈后续可以改为精确循环
+    cur.execute("SELECT COUNT(*) FROM detection_results WHERE cycle_id = ? AND review_status = 1 AND work_order_id IS NULL", (cycle_id,))
     high_risk_count = int(cur.fetchone()[0])
     conn.close()
+    
     return {
         "project_id": project_id,
         "cycle_id": cycle_id,
@@ -253,12 +253,12 @@ def get_prefill(project_id: int, cycle_id: int):
         "unit": p["unit"],
         "cycle_start_date": c["start_date"],
         "cycle_end_date": c["end_date"],
-        "high_risk_count": high_risk_count,
+        "high_risk_count": high_risk_count, # 仅供前端展示参考
     }
 
 
 @router.post("/create")
-def create_work_order(payload: WorkOrderCreate):
+def create_work_order(payload: WorkOrderCreateCustom):
     if not payload.defect_ids:
         raise HTTPException(status_code=400, detail="必须包含至少一个高危病害")
 
@@ -269,93 +269,98 @@ def create_work_order(payload: WorkOrderCreate):
         conn.close()
         raise HTTPException(status_code=404, detail="周期不存在或与项目不匹配")
 
-    # 校验 defect_ids 都属于该周期，且是高危，且未派单
-    placeholders = ",".join(["?"] * len(payload.defect_ids))
-    cur.execute(
-        f"""SELECT id FROM detection_results
-            WHERE id IN ({placeholders})
-              AND cycle_id = ?
-              AND review_status = 1
-              AND work_order_id IS NULL""",
-        payload.defect_ids + [payload.cycle_id],
-    )
-    ok_ids = {int(r[0]) for r in cur.fetchall()}
-    if len(ok_ids) != len(set(payload.defect_ids)):
+    # ================= 核心修改 3：解析虚拟 ID，更新 JSON 内部 =================
+    db_updates = {}
+    for vid in payload.defect_ids:
+        if "_" in str(vid):
+            db_id_str, idx_str = str(vid).split("_", 1)
+            db_updates.setdefault(int(db_id_str), []).append(int(idx_str))
+        else:
+            # 兼容极老的数据结构
+            db_updates.setdefault(int(vid), []).append(-1)
+
+    db_ids = list(db_updates.keys())
+    if not db_ids:
         conn.close()
-        raise HTTPException(status_code=400, detail="包含无效/非高危/已派单的病害记录")
+        raise HTTPException(status_code=400, detail="无效的病害ID")
 
     order_no = _make_order_no(payload.project_id)
     try:
         cur.execute(
             """INSERT INTO work_orders (order_no, project_id, cycle_id, unit, deadline, remarks)
                VALUES (?, ?, ?, ?, ?, ?)""",
-            (
-                order_no,
-                payload.project_id,
-                payload.cycle_id,
-                payload.unit,
-                payload.deadline,
-                payload.remarks,
-            ),
+            (order_no, payload.project_id, payload.cycle_id, payload.unit, payload.deadline, payload.remarks),
         )
         order_id = cur.lastrowid
 
-        cur.execute(
-            f"""UPDATE detection_results
-                SET work_order_id = ?
-                WHERE id IN ({placeholders})""",
-            [order_id] + payload.defect_ids,
-        )
+        for db_id, idx_list in db_updates.items():
+            if -1 in idx_list:
+                cur.execute("UPDATE detection_results SET work_order_id = ? WHERE id = ?", (order_id, db_id))
+            else:
+                cur.execute("SELECT detection_items FROM detection_results WHERE id = ?", (db_id,))
+                row = cur.fetchone()
+                if row and row[0]:
+                    items_list = _parse_json_maybe(row[0]) or []
+                    for idx in idx_list:
+                        if 0 <= idx < len(items_list):
+                            items_list[idx]["work_order_id"] = order_id # 盖上专属印章！
+                    cur.execute("UPDATE detection_results SET detection_items = ? WHERE id = ?", (json.dumps(items_list, ensure_ascii=False), db_id))
+
         conn.commit()
     except Exception as e:
         conn.rollback()
         conn.close()
         raise HTTPException(status_code=500, detail=f"创建工单失败: {str(e)}")
+        
     conn.close()
     return {"msg": "工单派发成功", "order_id": order_id, "order_no": order_no}
 
 
 @router.get("/list")
 def list_work_orders(project_id: int | None = None):
-    """历史工单列表（可按 project_id 过滤）"""
     conn = get_conn()
     cur = conn.cursor()
+    
+    query = """SELECT w.id, w.order_no, p.name AS bridge_name, w.unit,
+                      w.created_at AS dispatch_time, w.deadline, w.status
+               FROM work_orders w
+               LEFT JOIN projects p ON w.project_id = p.id"""
+    
     if project_id is None:
-        cur.execute(
-            """SELECT
-                   w.id, w.order_no, p.name AS bridge_name, w.unit,
-                   w.created_at AS dispatch_time, w.deadline, w.status,
-                   (SELECT COUNT(id) FROM detection_results d WHERE d.work_order_id = w.id) AS defect_count
-               FROM work_orders w
-               LEFT JOIN projects p ON w.project_id = p.id
-               ORDER BY w.id DESC"""
-        )
+        cur.execute(query + " ORDER BY w.id DESC")
     else:
-        cur.execute(
-            """SELECT
-                   w.id, w.order_no, p.name AS bridge_name, w.unit,
-                   w.created_at AS dispatch_time, w.deadline, w.status,
-                   (SELECT COUNT(id) FROM detection_results d WHERE d.work_order_id = w.id) AS defect_count
-               FROM work_orders w
-               LEFT JOIN projects p ON w.project_id = p.id
-               WHERE w.project_id = ?
-               ORDER BY w.id DESC""",
-            (project_id,),
-        )
+        cur.execute(query + " WHERE w.project_id = ? ORDER BY w.id DESC", (project_id,))
+        
     rows = cur.fetchall()
+    
+    # 动态计算每个工单真实的病害数量
+    cur.execute("SELECT work_order_id, detection_items FROM detection_results WHERE work_order_id IS NOT NULL OR detection_items LIKE '%\"work_order_id\":%'")
+    dr_rows = cur.fetchall()
+    
+    wo_counts = {}
+    for w_id, items_json in dr_rows:
+        if w_id:
+            wo_counts[w_id] = wo_counts.get(w_id, 0) + 1
+        if items_json:
+            items = _parse_json_maybe(items_json) or []
+            for it in items:
+                wo = it.get("work_order_id")
+                if wo:
+                    wo_counts[wo] = wo_counts.get(wo, 0) + 1
+                    
     conn.close()
 
     result: list[dict] = []
     for r in rows:
         d = dict(r)
         d["status_text"] = _status_text(d.get("status"))
+        d["defect_count"] = wo_counts.get(d["id"], 0)
         result.append(d)
     return result
 
 
 @router.get("/{order_id}")
 def get_work_order_detail(order_id: int):
-    """工单详情 + 病害明细（按按钮展开查看）"""
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
@@ -372,16 +377,19 @@ def get_work_order_detail(order_id: int):
         conn.close()
         raise HTTPException(status_code=404, detail="工单不存在")
 
+    # ================= 核心修改 4：精确找出属于这个工单的病害 =================
+    like_str1 = f'%\"work_order_id\": {order_id},%'
+    like_str2 = f'%\"work_order_id\": {order_id}}}%'
+    
     cur.execute(
         """SELECT id, defect_type, defect_counts, severity, confidence, max_confidence,
-                  geom_params, raw_path, result_path,
-                  detection_items,
+                  geom_params, raw_path, result_path, detection_items,
                   review_status, work_order_id, remarks,
                   repair_status, repair_pic_path, repair_remark, repaired_at
            FROM detection_results
-           WHERE work_order_id = ?
+           WHERE work_order_id = ? OR detection_items LIKE ? OR detection_items LIKE ?
            ORDER BY id DESC""",
-        (order_id,),
+        (order_id, like_str1, like_str2),
     )
     rows = cur.fetchall()
     conn.close()
@@ -392,8 +400,12 @@ def get_work_order_detail(order_id: int):
         d["raw_url"] = _to_upload_url(d.get("raw_path"))
         d["result_url"] = _to_upload_url(d.get("result_path"))
         d["repair_pic_url"] = _to_upload_url(d.get("repair_pic_path"))
-        # 以“病害”为粒度展开：一病害一行
-        defects.extend(_expand_defects_by_detection_items(d))
+        
+        expanded = _expand_defects_by_detection_items(d)
+        for ext in expanded:
+            # 只塞入专属印章对应的工单
+            if ext.get("defect_work_order_id") == order_id or d.get("work_order_id") == order_id:
+                defects.append(ext)
 
     data = dict(w)
     data["defects"] = defects
