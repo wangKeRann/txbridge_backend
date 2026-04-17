@@ -348,6 +348,35 @@ app.mount("/api/uploads", StaticFiles(directory=str(UPLOADS_ROOT.resolve())), na
 def startup():
     init_db()
 
+
+@app.get("/api/forward_to_ai")
+async def forward_to_ai(request: Request):
+    """
+    AI 智能体访问前置接口
+    前端点击按钮后先请求这里，后端处理完业务逻辑后下发真实的 AI URL
+    """
+    # 1. 业务逻辑处理：你可以在这里获取 request.cookies 进行鉴权验证
+    client_ip = request.client.host
+    print(f"📡 [AI 访问请求] 收到来自 {client_ip} 的 AI 助手访问请求")
+
+    # 2. 记录日志到数据库（可选，利用你已有的 SQLite 连接）
+    # conn = get_conn()
+    # cur = conn.cursor()
+    # cur.execute("INSERT INTO access_logs (ip, action, time) VALUES (?, ?, ?)", (client_ip, "OPEN_AI", datetime.now()))
+    # conn.commit()
+    # conn.close()
+
+    # 3. 业务逻辑放行：告诉前端跳转到 Nginx 代理好的 /chat 路由
+    # 巧妙之处：Nginx 接管 /chat 后，会自动把它极其高效地穿透转发给本地的 5003 端口
+    return JSONResponse(
+        content={
+            "status": "success",
+            "msg": "授权成功",
+            "redirect_url": "/chat",
+        }
+    )
+
+
 @app.get("/")
 def root():
     return {"msg": "txbridge.cn 安全 API 运行中", "docs": "/docs"}
