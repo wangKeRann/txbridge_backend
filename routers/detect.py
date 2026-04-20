@@ -4,7 +4,7 @@ import uuid
 import json
 from pathlib import Path
 import httpx
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
 from pydantic import BaseModel
 
 from config import MODEL_STANDARD_URL, MODEL_CUSTOM_URL, UPLOADS_ROOT
@@ -13,6 +13,114 @@ from services import ensure_cycle_dirs, get_cycle_path
 from services.defect_severity import is_high_risk_detection, severity_from_detection
 
 router = APIRouter(prefix="", tags=["detect"])
+
+def _as_float(v, default: float | None = None) -> float | None:
+    try:
+        if v is None:
+            return default
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _needs_review_for_defect(det: dict) -> tuple[int, list[str], dict]:
+    """
+    病害级复检规则（命中任意一条即 needs_review=1）：
+    1) risk_level == 高危
+    2) confidence < 0.7
+    3) 几何参数落在“高危阈值下界的 5% 临界区间”
+    """
+    reasons: list[str] = []
+    hit: dict = {}
+
+    risk = str(
+        det.get("risk_level")
+        or det.get("riskLevel")
+        or det.get("risk")
+        or det.get("severity")
+        or ""
+    ).strip()
+    if risk == "高危":
+        reasons.append("HIGH_RISK")
+    conf = _as_float(det.get("confidence"), default=None)
+    if conf is not None and conf < 0.7:
+        reasons.append("LOW_CONF")
+        hit["confidence"] = conf
+
+    disease_type = str(det.get("disease_type") or det.get("disease_name") or det.get("class") or "").strip()
+    geom = det.get("geometry_params") or det.get("geom_params") or {}
+    if isinstance(geom, str) and geom.strip():
+        try:
+            geom = json.loads(geom)
+        except Exception:
+            geom = {}
+    if not isinstance(geom, dict):
+        geom = {}
+
+    near_items: list[dict] = []
+    if disease_type in ("泛碱", "剥落"):
+        threshold = 0.2 if disease_type == "泛碱" else 0.1
+        area = _as_float(geom.get("area_m2"), default=None)
+        if area is not None and (threshold * 0.95) <= area < threshold:
+            near_items.append(
+                {"metric": "area_m2", "value": area, "range": [threshold * 0.95, threshold], "threshold": threshold}
+            )
+    if disease_type == "裂缝":
+        length_m = _as_float(geom.get("length_m"), default=None)
+        width_mm = _as_float(geom.get("width_mm"), default=None)
+        if length_m is not None and (1.0 * 0.95) <= length_m < 1.0:
+            near_items.append({"metric": "length_m", "value": length_m, "range": [0.95, 1.0], "threshold": 1.0})
+        if width_mm is not None and (0.2 * 0.95) <= width_mm < 0.2:
+            near_items.append({"metric": "width_mm", "value": width_mm, "range": [0.19, 0.2], "threshold": 0.2})
+
+    if near_items:
+        reasons.append("NEAR_THRESHOLD")
+        hit["near_threshold"] = near_items
+
+    return (1 if reasons else 0), reasons, hit
+
+
+def _aggregate_needs_review(items: list[dict]) -> tuple[list[dict], int, str, str]:
+    new_items: list[dict] = []
+    reasons_counter = {"HIGH_RISK": 0, "LOW_CONF": 0, "NEAR_THRESHOLD": 0}
+    aggregated_reasons: set[str] = set()
+    needs_review_count = 0
+
+    for det in items:
+        det = dict(det or {})
+        risk = str(
+            det.get("risk_level")
+            or det.get("riskLevel")
+            or det.get("risk")
+            or det.get("severity")
+            or ""
+        ).strip()
+        det["defect_high_risk"] = 1 if risk == "高危" else 0
+        needs_review, reasons, hit = _needs_review_for_defect(det)
+        det["needs_review"] = needs_review
+        det["needs_review_reasons"] = reasons
+        det["review_threshold_hit"] = hit
+        if needs_review:
+            needs_review_count += 1
+            for r in reasons:
+                aggregated_reasons.add(r)
+                if r in reasons_counter:
+                    reasons_counter[r] += 1
+        new_items.append(det)
+
+    needs_review_db = 1 if needs_review_count > 0 else 0
+    needs_review_reasons_db = json.dumps(sorted(list(aggregated_reasons)), ensure_ascii=False)
+    review_stats_db = json.dumps(
+        {
+            "total": len(new_items),
+            "needs_review": needs_review_count,
+            "high_risk": reasons_counter["HIGH_RISK"],
+            "low_conf": reasons_counter["LOW_CONF"],
+            "near_threshold": reasons_counter["NEAR_THRESHOLD"],
+        },
+        ensure_ascii=False,
+    )
+    return new_items, needs_review_db, needs_review_reasons_db, review_stats_db
 
 
 class SegmentRequest(BaseModel):
@@ -67,6 +175,14 @@ async def detect_upload(
     defect_counts = {}
     severity_level = "轻微"
     detection_items = []
+    fast_total_defects = 0
+    fast_defect_counts = {}
+    fast_max_confidence = 0.0
+    fast_has_high_conf = 0
+    precise_total_defects = 0
+    precise_max_confidence = 0.0
+    precise_high_risk_count = 0
+    precise_has_high_risk = 0
 
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
@@ -89,6 +205,10 @@ async def detect_upload(
             detection_items = body.get("detections", []) or []
             has_high_conf = is_high_risk_detection(total_defects, max_confidence, threshold=0.9)
             severity_level = severity_from_detection(total_defects, max_confidence, high_threshold=0.9, mid_threshold=0.6)
+            fast_total_defects = int(total_defects or 0)
+            fast_defect_counts = defect_counts
+            fast_max_confidence = float(max_confidence or 0.0)
+            fast_has_high_conf = 1 if has_high_conf else 0
         else:
             # 8002 分割接口返回的明细（包含风险等级/几何参数）
             detection_items = body.get("detections", []) or []
@@ -114,6 +234,20 @@ async def detect_upload(
                 max_confidence = max_conf
                 has_high_conf = is_high_risk_detection(total_defects, max_confidence, threshold=0.9)
                 severity_level = severity_from_detection(total_defects, max_confidence, high_threshold=0.9, mid_threshold=0.6)
+                precise_total_defects = int(total_defects or 0)
+                precise_max_confidence = float(max_confidence or 0.0)
+                for det in detection_items:
+                    risk = str(
+                        det.get("risk_level")
+                        or det.get("riskLevel")
+                        or det.get("risk")
+                        or det.get("severity")
+                        or ""
+                    ).strip()
+                    if risk == "高危":
+                        precise_high_risk_count += 1
+                    det["defect_high_risk"] = 1 if risk == "高危" else 0
+                precise_has_high_risk = 1 if precise_high_risk_count > 0 else 0
         
         if not image_b64:
             raise HTTPException(status_code=500, detail="算力节点未返回结果图")
@@ -135,8 +269,12 @@ async def detect_upload(
 
     cur.execute(
         """INSERT INTO detection_results 
-           (cycle_id, filename, raw_path, result_path, op, total_defects, defect_counts, max_confidence, has_high_conf, is_secondary_processed, segment_paths, detection_items, confidence, severity, remarks)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           (cycle_id, filename, raw_path, result_path, op,
+            total_defects, defect_counts, max_confidence, has_high_conf,
+            fast_total_defects, fast_defect_counts, fast_max_confidence, fast_has_high_conf,
+            precise_total_defects, precise_max_confidence, precise_high_risk_count, precise_has_high_risk,
+            is_secondary_processed, segment_paths, detection_items, confidence, severity, remarks)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             cycle_id, 
             file.filename or unique_name, 
@@ -147,6 +285,14 @@ async def detect_upload(
             str(defect_counts).replace("'", '"'), 
             max_confidence, 
             1 if has_high_conf else 0, 
+            fast_total_defects,
+            json.dumps(fast_defect_counts, ensure_ascii=False) if fast_defect_counts else None,
+            fast_max_confidence,
+            fast_has_high_conf,
+            precise_total_defects,
+            precise_max_confidence,
+            precise_high_risk_count,
+            precise_has_high_risk,
             is_secondary,
             segment_paths_json,
             json.dumps(detection_items, ensure_ascii=False),
@@ -173,92 +319,102 @@ async def detect_upload(
     }
 
 @router.get("/detection-results", response_model=list)
-def list_detection_results(cycle_id: int):
+def list_detection_results(
+    cycle_id: int = Query(...),
+    view_mode: str = Query("fast", pattern="^(fast|precise)$"),
+    high_conf: str = Query("all", pattern="^(all|1|0)$"),
+):
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute(
-        """SELECT id, filename, raw_path, result_path, segment_paths, op, total_defects, defect_counts, detection_items, confidence, severity, review_status,
-                  work_order_id,
-                  max_confidence, has_high_conf, is_secondary_processed, remarks
-           FROM detection_results WHERE cycle_id = ? ORDER BY id DESC""",
-        (cycle_id,),
-    )
-    rows = cur.fetchall()
+    where = ["cycle_id = ?"]
+    params = [cycle_id]
+    # 仅快速识别视图支持高置信度筛选
+    if view_mode == "fast" and high_conf in ("1", "0"):
+        where.append("COALESCE(fast_has_high_conf, has_high_conf) = ?")
+        params.append(int(high_conf))
+
+    sql = f"""
+        SELECT
+            id, cycle_id, filename, raw_path, result_path, segment_paths, op,
+            total_defects, defect_counts, max_confidence, has_high_conf,
+            fast_total_defects, fast_defect_counts, fast_max_confidence, fast_has_high_conf,
+            precise_total_defects, precise_max_confidence, precise_high_risk_count, precise_has_high_risk,
+            is_secondary_processed, detection_items, defect_type, geom_params,
+            severity, confidence, review_status, work_order_id, remarks, created_at,
+            needs_review, needs_review_reasons, review_stats
+        FROM detection_results
+        WHERE {" AND ".join(where)}
+        ORDER BY id DESC
+    """
+    cur.execute(sql, params)
+    rows = [dict(r) for r in cur.fetchall()]
     conn.close()
-    items = []
-    for r in rows:
-        d = dict(r)
-        # 兼容历史数据：如果 severity/confidence 当初没写入，则按统计值动态补齐
-        if not d.get("severity"):
-            try:
-                d["confidence"] = float(d.get("confidence") or d.get("max_confidence") or 0.0)
-            except (TypeError, ValueError):
-                d["confidence"] = 0.0
-            d["severity"] = severity_from_detection(
-                d.get("total_defects", 0),
-                float(d.get("max_confidence") or 0.0),
-                high_threshold=0.9,
-                mid_threshold=0.6,
+    if view_mode == "fast":
+        return rows
+
+    # precise: 一病害一行
+    precise_rows = []
+    for row in rows:
+        dets_raw = row.get("detection_items")
+        try:
+            dets = json.loads(dets_raw) if dets_raw else []
+            if not isinstance(dets, list):
+                dets = []
+        except Exception:
+            dets = []
+
+        # 优先第一张 segment 图
+        seg_first = ""
+        try:
+            segs = json.loads(row.get("segment_paths") or "[]")
+            if isinstance(segs, list) and segs:
+                seg_first = segs[0]
+        except Exception:
+            pass
+
+        for idx, d in enumerate(dets):
+            precise_rows.append(
+                {
+                    "id": row["id"],
+                    "virtual_id": f"{row['id']}_{idx}",
+                    "source_result_id": row["id"],
+                    "cycle_id": row["cycle_id"],
+                    "raw_path": row.get("raw_path"),
+                    "result_path": row.get("result_path"),
+                    "segment_path": d.get("single_image_path") or seg_first,
+                    "single_image_path": d.get("single_image_path"),
+                    "work_order_id": row.get("work_order_id"),
+                    "review_status": row.get("review_status"),
+                    # 病害级字段不回退到图片级，避免“连片确认”污染
+                    "defect_review_status": d.get("review_status", 0),
+                    "risk_level": d.get("risk_level") or d.get("severity"),
+                    "review_action": d.get("review_action"),
+                    "manual_level": d.get("manual_level"),
+                    "final_level": d.get("final_level"),
+                    "param_status": d.get("param_status"),
+                    "disposition": d.get("disposition"),
+                    "needs_review": d.get("needs_review"),
+                    "needs_review_reasons": d.get("needs_review_reasons"),
+                    "created_at": row.get("created_at"),
+                    "defect_index": idx + 1,
+                    "defect_type": d.get("disease_type")
+                    or d.get("disease_name")
+                    or d.get("class")
+                    or d.get("chinese_class")
+                    or row.get("defect_type"),
+                    "defect_high_risk": d.get("defect_high_risk", 1 if (d.get("risk_level") == "高危") else 0),
+                    "confidence": d.get("confidence", row.get("confidence")),
+                    "severity": d.get("severity")
+                    or d.get("risk_level")
+                    or row.get("severity"),
+                    "geom_params": d.get("bbox")
+                    or d.get("polygon")
+                    or d.get("geom")
+                    or d.get("geometry_params")
+                    or row.get("geom_params"),
+                }
             )
-        # 一病害一行：优先使用 detection_items 展开
-        det_items = d.get("detection_items")
-        parsed_det_items = []
-        if isinstance(det_items, str) and det_items.strip():
-            try:
-                parsed_det_items = json.loads(det_items)
-            except Exception:
-                parsed_det_items = []
-        elif isinstance(det_items, list):
-            parsed_det_items = det_items
-
-        if isinstance(parsed_det_items, list) and parsed_det_items:
-            per_type_counter = {}
-            # 与派单侧对齐：idx 从 0 开始
-            for idx, it in enumerate(parsed_det_items):
-                cls_name = (
-                    it.get("disease_type")
-                    or it.get("chinese_class")
-                    or it.get("class")
-                    or "未知"
-                )
-                per_type_counter[cls_name] = per_type_counter.get(cls_name, 0) + 1
-                disease_no = it.get("disease_no") or per_type_counter[cls_name]
-                disease_name = it.get("disease_name") or f"{disease_no}{cls_name}"
-                conf_v = it.get("confidence")
-                try:
-                    conf_float = float(conf_v) if conf_v is not None else 0.0
-                except (TypeError, ValueError):
-                    conf_float = 0.0
-
-                geom_text = it.get("geometry_text")
-                if not geom_text and it.get("geometry_params"):
-                    geom_text = json.dumps(it.get("geometry_params"), ensure_ascii=False)
-
-                row = dict(d)
-                row["virtual_id"] = f"{d['id']}_{idx}"
-                row["defect_work_order_id"] = it.get("work_order_id")
-                row["disease_no"] = disease_no
-                row["disease_name"] = disease_name
-                row["disease_type"] = cls_name
-                row["risk_level"] = it.get("risk_level") or row.get("severity") or "未知"
-                row["geometry_text"] = geom_text or ""
-                row["confidence"] = conf_float
-                row["max_confidence"] = conf_float
-                row["defect_counts"] = {cls_name: 1}
-                row["remarks"] = row.get("remarks") or ""
-                
-                # 如果该病害有专属单图，则覆盖 segment_paths，前端点击该行时就显示这张单病害图
-                single_img = it.get("single_image_path")
-                if single_img:
-                    row["segment_paths"] = json.dumps([single_img], ensure_ascii=False)
-
-                items.append(row)
-        else:
-            # 兼容历史记录：仍按一图一行返回
-            d["virtual_id"] = str(d["id"])
-            d["defect_work_order_id"] = d.get("work_order_id")
-            items.append(d)
-    return items
+    return precise_rows
 
 
 @router.post("/deep-segment")
@@ -276,6 +432,8 @@ async def deep_segment(req: SegmentRequest):
             dr.raw_path,
             dr.cycle_id,
             dr.filename,
+            dr.fast_has_high_conf,
+            dr.has_high_conf,
             ic.project_id
         FROM detection_results dr
         JOIN inspection_cycles ic ON dr.cycle_id = ic.id
@@ -291,6 +449,15 @@ async def deep_segment(req: SegmentRequest):
     raw_path_db = row["raw_path"]
     project_id = row["project_id"]
     cycle_id = row["cycle_id"]
+    # 流程门禁：必须先通过 8001 图片级判定（存在病害且最高置信度>0.9）才能进入 8002
+    fast_gate = int(row["fast_has_high_conf"] or 0)
+    legacy_gate = int(row["has_high_conf"] or 0)
+    if fast_gate != 1 and legacy_gate != 1:
+        conn.close()
+        raise HTTPException(
+            status_code=400,
+            detail="该记录未通过快速识别门禁（需存在病害且最高置信度>0.9），不允许直接进入精准定位",
+        )
 
     rel_path = str(raw_path_db or "").lstrip("/")
     if rel_path.startswith("api/uploads/"):
@@ -356,18 +523,47 @@ async def deep_segment(req: SegmentRequest):
             except Exception as e:
                 print(f"保存单病害图片失败: {e}")
 
+    # 3.1 计算复检标记（病害级 + 图片级聚合）
+    if not isinstance(detection_items, list):
+        detection_items = []
+    detection_items, needs_review_db, needs_review_reasons_db, review_stats_db = _aggregate_needs_review(detection_items)
+    precise_total_defects = len(detection_items)
+    precise_max_confidence = 0.0
+    precise_high_risk_count = 0
+    for det in detection_items:
+        c = _as_float(det.get("confidence"), default=0.0) or 0.0
+        if c > precise_max_confidence:
+            precise_max_confidence = c
+        if int(det.get("defect_high_risk") or 0) == 1:
+            precise_high_risk_count += 1
+    precise_has_high_risk = 1 if precise_high_risk_count > 0 else 0
+
     # 4. 更新数据库该条记录
     cur.execute(
         """
         UPDATE detection_results 
         SET segment_paths = ?, 
             detection_items = ?,
-            is_secondary_processed = 1
+            is_secondary_processed = 1,
+            precise_total_defects = ?,
+            precise_max_confidence = ?,
+            precise_high_risk_count = ?,
+            precise_has_high_risk = ?,
+            needs_review = ?,
+            needs_review_reasons = ?,
+            review_stats = ?
         WHERE id = ?
         """,
         (
             json.dumps(db_segment_paths, ensure_ascii=False),
             json.dumps(detection_items, ensure_ascii=False),
+            precise_total_defects,
+            precise_max_confidence,
+            precise_high_risk_count,
+            precise_has_high_risk,
+            needs_review_db,
+            needs_review_reasons_db,
+            review_stats_db,
             req.record_id,
         ),
     )

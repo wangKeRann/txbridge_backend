@@ -50,6 +50,23 @@ def init_db():
             has_high_conf INTEGER DEFAULT 0,            -- 是否包含高置信度 (1=是, 0=否)
             is_secondary_processed INTEGER DEFAULT 0,   -- 是否已进行二次分割/处理 (1=是, 0=否)
             detection_items TEXT,                       -- 单病害明细列表(JSON字符串)
+
+            -- 【新增】语义拆分：8001 图片级(快速识别)判定字段
+            fast_total_defects INTEGER DEFAULT 0,       -- 8001 图像级总病害数
+            fast_defect_counts TEXT,                    -- 8001 图像级分类统计(JSON)
+            fast_max_confidence REAL DEFAULT 0.0,      -- 8001 图像级最高置信度
+            fast_has_high_conf INTEGER DEFAULT 0,       -- 8001 是否命中“存在病害且最高置信度>0.9”
+
+            -- 【新增】语义拆分：8002 病害级(精准定位)聚合字段
+            precise_total_defects INTEGER DEFAULT 0,    -- 8002 病害级总数
+            precise_max_confidence REAL DEFAULT 0.0,    -- 8002 病害级最高置信度
+            precise_high_risk_count INTEGER DEFAULT 0,  -- 8002 病害级“高危”数量
+            precise_has_high_risk INTEGER DEFAULT 0,    -- 8002 是否存在“高危”病害
+
+            -- 【新增】人工复检聚合字段（图片级）
+            needs_review INTEGER DEFAULT 0,             -- 该图是否存在至少一个病害需要复检
+            needs_review_reasons TEXT,                  -- 触发原因聚合 (JSON字符串, 如 ["HIGH_RISK","LOW_CONF"])
+            review_stats TEXT,                          -- 聚合统计 (JSON字符串, 如 {"total":5,"needs_review":2,...})
             
             -- 【原有】向后兼容或用于手动覆盖的字段
             defect_type TEXT,
@@ -103,6 +120,32 @@ def init_db():
             cur.execute("ALTER TABLE detection_results ADD COLUMN is_secondary_processed INTEGER DEFAULT 0")
         if "detection_items" not in dr_cols:
             cur.execute("ALTER TABLE detection_results ADD COLUMN detection_items TEXT")
+
+        # 动态补齐【新增】的语义拆分字段（8001/8002）
+        if "fast_total_defects" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN fast_total_defects INTEGER DEFAULT 0")
+        if "fast_defect_counts" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN fast_defect_counts TEXT")
+        if "fast_max_confidence" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN fast_max_confidence REAL DEFAULT 0.0")
+        if "fast_has_high_conf" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN fast_has_high_conf INTEGER DEFAULT 0")
+        if "precise_total_defects" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN precise_total_defects INTEGER DEFAULT 0")
+        if "precise_max_confidence" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN precise_max_confidence REAL DEFAULT 0.0")
+        if "precise_high_risk_count" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN precise_high_risk_count INTEGER DEFAULT 0")
+        if "precise_has_high_risk" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN precise_has_high_risk INTEGER DEFAULT 0")
+
+        # 动态补齐【新增】的人工复检聚合字段
+        if "needs_review" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN needs_review INTEGER DEFAULT 0")
+        if "needs_review_reasons" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN needs_review_reasons TEXT")
+        if "review_stats" not in dr_cols:
+            cur.execute("ALTER TABLE detection_results ADD COLUMN review_stats TEXT")
             
     except Exception as e:
         print(f"动态更新检测结果表字段时出错: {e}")
@@ -136,6 +179,28 @@ def init_db():
 
 
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(
+        DB_PATH,
+        timeout=30,              # 遇到锁等待最多 30s
+        check_same_thread=False, # FastAPI 多线程下更稳
+    )
     conn.row_factory = sqlite3.Row
+    # WAL + busy_timeout，降低写锁冲突
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
     return conn
+
+
+def detection_items_like_patterns_for_work_order(wo_id: int) -> tuple[str, ...]:
+    """LIKE 子串，用于在 detection_items JSON 中匹配某工单的 work_order_id。
+
+    json.dumps 默认 separators 为 (', ', ': ')，键后会有空格；紧凑序列化则没有。
+    同时匹配 ``\"work_order_id\": 12`` 与 ``\"work_order_id\":12`` 两种写法。
+    """
+    return (
+        f'%\"work_order_id\": {wo_id},%',
+        f'%\"work_order_id\": {wo_id}' + '}%',
+        f'%\"work_order_id\":{wo_id},%',
+        f'%\"work_order_id\":{wo_id}' + '}%',
+    )

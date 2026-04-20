@@ -7,7 +7,7 @@ from datetime import datetime
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from database import get_conn
+from database import detection_items_like_patterns_for_work_order, get_conn
 from models import WorkOrderStatusUpdate
 
 router = APIRouter(prefix="/work-orders", tags=["work-orders"])
@@ -111,6 +111,10 @@ def _expand_defects_by_detection_items(record: dict) -> list[dict]:
     det_items = _parse_json_maybe(record.get("detection_items"))
     review_status = int(record.get("review_status") or 0)
     force_high = review_status == 1
+    seg_paths = _parse_json_maybe(record.get("segment_paths"))
+    seg_first = None
+    if isinstance(seg_paths, list) and seg_paths:
+        seg_first = _to_upload_url(seg_paths[0])
 
     if not isinstance(det_items, list) or not det_items:
         geometry_text, geometry_params = _extract_geometry_fields(record)
@@ -122,6 +126,9 @@ def _expand_defects_by_detection_items(record: dict) -> list[dict]:
         # 老数据默认虚拟 ID 为原 ID
         record["virtual_id"] = str(record["id"])
         record["defect_work_order_id"] = record.get("work_order_id")
+        if seg_first:
+            record["segment_paths"] = [seg_first]
+            record["result_url"] = seg_first
         return [record]
 
     per_type_counter: dict[str, int] = {}
@@ -179,6 +186,23 @@ def _expand_defects_by_detection_items(record: dict) -> list[dict]:
         row["defect_type"] = cls_name
         row["defect_counts"] = {cls_name: 1}
         row["remarks"] = row.get("remarks") or ""
+        # 病害级人工复检状态（避免按图片级状态“连带”）
+        row["defect_review_status"] = it.get("review_status", 0)
+        # 病害级修复状态（避免沿用图片级 repair_status / repair_pic_*）
+        row["repair_status"] = int(it.get("repair_status") or 0)
+        row["repair_pic_path"] = it.get("repair_pic_path")
+        row["repair_remark"] = it.get("repair_remark")
+        row["repaired_at"] = it.get("repaired_at")
+        row["repair_pic_url"] = _to_upload_url(it.get("repair_pic_path"))
+        # 病害级图片优先：single_image_path > 分割图首张 > 图片级 result_url
+        single_img_url = _to_upload_url(it.get("single_image_path"))
+        row["single_image_path"] = single_img_url
+        if single_img_url:
+            row["result_url"] = single_img_url
+            row["segment_paths"] = [single_img_url]
+        elif seg_first:
+            row["segment_paths"] = [seg_first]
+            row["result_url"] = seg_first
 
         expanded.append(row)
 
@@ -198,9 +222,10 @@ def get_candidates(project_id: int, cycle_id: int):
     cur.execute(
         """SELECT id, cycle_id, defect_type, defect_counts, severity,
                   confidence, max_confidence, raw_path, result_path, work_order_id,
-                  review_status, geom_params, detection_items
+                  review_status, geom_params, detection_items, segment_paths,
+                  needs_review, needs_review_reasons
            FROM detection_results
-           WHERE cycle_id = ? AND review_status = 1 AND is_secondary_processed = 1
+           WHERE cycle_id = ? AND is_secondary_processed = 1
            ORDER BY id DESC""",
         (cycle_id,),
     )
@@ -217,11 +242,7 @@ def get_candidates(project_id: int, cycle_id: int):
         for ext in expanded:
             # 只返回没有被派单过的单个病害
             if not ext.get("defect_work_order_id") and not d.get("work_order_id"):
-                # ================= 核心修改 2：把同图的轻微/中等病害挡在门外 =================
-                rl = ext.get("risk_level", "")
-                if "高危" in rl or "严重" in rl or "高" in rl:
-                    items.append(ext)
-                # ====================================================================
+                items.append(ext)
     return items
 
 
@@ -239,10 +260,38 @@ def get_prefill(project_id: int, cycle_id: int):
     if not c:
         conn.close()
         raise HTTPException(status_code=404, detail="周期不存在或与项目不匹配")
-
-    # 这里采用快速计算，如果有性能瓶颈后续可以改为精确循环
-    cur.execute("SELECT COUNT(*) FROM detection_results WHERE cycle_id = ? AND review_status = 1 AND work_order_id IS NULL", (cycle_id,))
-    high_risk_count = int(cur.fetchone()[0])
+    # 病害级统计：统计“可派发病害数量”（未派单）
+    cur.execute(
+        """
+        SELECT id, review_status, work_order_id, detection_items
+        FROM detection_results
+        WHERE cycle_id = ? AND is_secondary_processed = 1
+        """,
+        (cycle_id,),
+    )
+    rows = cur.fetchall()
+    high_risk_count = 0
+    for r in rows:
+        d = dict(r)
+        # 图片级已派单则整条跳过
+        if d.get("work_order_id"):
+            continue
+        items = _parse_json_maybe(d.get("detection_items")) or []
+        if isinstance(items, list) and items:
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                # 病害级已派单跳过
+                if it.get("work_order_id"):
+                    continue
+                high_risk_count += 1
+        else:
+            # 兼容老数据（无 detection_items）
+            rs = d.get("review_status")
+            rs_int = int(rs) if isinstance(rs, int) or (isinstance(rs, str) and str(rs).isdigit()) else 0
+            # 老数据保持可派发兜底（按图片级已复检语义）
+            if rs_int in (1, 2):
+                high_risk_count += 1
     conn.close()
     
     return {
@@ -253,7 +302,9 @@ def get_prefill(project_id: int, cycle_id: int):
         "unit": p["unit"],
         "cycle_start_date": c["start_date"],
         "cycle_end_date": c["end_date"],
-        "high_risk_count": high_risk_count, # 仅供前端展示参考
+        # 新语义：可派发病害数量（保留 high_risk_count 兼容旧前端）
+        "dispatchable_count": high_risk_count,
+        "high_risk_count": high_risk_count,
     }
 
 
@@ -272,12 +323,11 @@ def create_work_order(payload: WorkOrderCreateCustom):
     # ================= 核心修改 3：解析虚拟 ID，更新 JSON 内部 =================
     db_updates = {}
     for vid in payload.defect_ids:
-        if "_" in str(vid):
-            db_id_str, idx_str = str(vid).split("_", 1)
-            db_updates.setdefault(int(db_id_str), []).append(int(idx_str))
-        else:
-            # 兼容极老的数据结构
-            db_updates.setdefault(int(vid), []).append(-1)
+        if "_" not in str(vid):
+            conn.close()
+            raise HTTPException(status_code=400, detail="defect_ids 必须是 virtual_id 格式 (recordId_index)")
+        db_id_str, idx_str = str(vid).split("_", 1)
+        db_updates.setdefault(int(db_id_str), []).append(int(idx_str))
 
     db_ids = list(db_updates.keys())
     if not db_ids:
@@ -294,17 +344,20 @@ def create_work_order(payload: WorkOrderCreateCustom):
         order_id = cur.lastrowid
 
         for db_id, idx_list in db_updates.items():
-            if -1 in idx_list:
-                cur.execute("UPDATE detection_results SET work_order_id = ? WHERE id = ?", (order_id, db_id))
-            else:
-                cur.execute("SELECT detection_items FROM detection_results WHERE id = ?", (db_id,))
-                row = cur.fetchone()
-                if row and row[0]:
-                    items_list = _parse_json_maybe(row[0]) or []
-                    for idx in idx_list:
-                        if 0 <= idx < len(items_list):
-                            items_list[idx]["work_order_id"] = order_id # 盖上专属印章！
-                    cur.execute("UPDATE detection_results SET detection_items = ? WHERE id = ?", (json.dumps(items_list, ensure_ascii=False), db_id))
+            cur.execute("SELECT detection_items FROM detection_results WHERE id = ?", (db_id,))
+            row = cur.fetchone()
+            if not row or not row[0]:
+                raise HTTPException(status_code=400, detail=f"记录 {db_id} 缺少病害级数据，无法按 virtual_id 派单")
+            items_list = _parse_json_maybe(row[0]) or []
+            for idx in idx_list:
+                if not (0 <= idx < len(items_list)):
+                    raise HTTPException(status_code=400, detail=f"virtual_id 索引越界: {db_id}_{idx}")
+                det = items_list[idx] if isinstance(items_list[idx], dict) else {}
+                if det.get("work_order_id"):
+                    raise HTTPException(status_code=400, detail=f"病害已派单: {db_id}_{idx}")
+                det["work_order_id"] = order_id  # 盖上专属印章
+                items_list[idx] = det
+            cur.execute("UPDATE detection_results SET detection_items = ? WHERE id = ?", (json.dumps(items_list, ensure_ascii=False), db_id))
 
         conn.commit()
     except Exception as e:
@@ -378,18 +431,19 @@ def get_work_order_detail(order_id: int):
         raise HTTPException(status_code=404, detail="工单不存在")
 
     # ================= 核心修改 4：精确找出属于这个工单的病害 =================
-    like_str1 = f'%\"work_order_id\": {order_id},%'
-    like_str2 = f'%\"work_order_id\": {order_id}}}%'
-    
+    like_pats = detection_items_like_patterns_for_work_order(order_id)
+
     cur.execute(
         """SELECT id, defect_type, defect_counts, severity, confidence, max_confidence,
-                  geom_params, raw_path, result_path, detection_items,
+                  geom_params, raw_path, result_path, detection_items, segment_paths,
                   review_status, work_order_id, remarks,
                   repair_status, repair_pic_path, repair_remark, repaired_at
            FROM detection_results
-           WHERE work_order_id = ? OR detection_items LIKE ? OR detection_items LIKE ?
+           WHERE work_order_id = ?
+              OR detection_items LIKE ? OR detection_items LIKE ?
+              OR detection_items LIKE ? OR detection_items LIKE ?
            ORDER BY id DESC""",
-        (order_id, like_str1, like_str2),
+        (order_id, *like_pats),
     )
     rows = cur.fetchall()
     conn.close()
@@ -404,7 +458,7 @@ def get_work_order_detail(order_id: int):
         expanded = _expand_defects_by_detection_items(d)
         for ext in expanded:
             # 只塞入专属印章对应的工单
-            if ext.get("defect_work_order_id") == order_id or d.get("work_order_id") == order_id:
+            if ext.get("defect_work_order_id") == order_id:
                 defects.append(ext)
 
     data = dict(w)

@@ -25,7 +25,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "best_standard.pt")
 
 # 中文字体路径
-FONT_PATH = os.path.join(BASE_DIR, "simhei.ttf")
+FONT_PATH = os.path.join(BASE_DIR, "SourceHanSansCN-Normal.ttf")
 if not os.path.isfile(FONT_PATH):
     _win_font = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "Fonts", "msyh.ttc")
     FONT_PATH = _win_font if os.path.isfile(_win_font) else None
@@ -172,9 +172,15 @@ def _draw_chinese_label(
     text_h = (bottom - top) + 6
     rgb_box_color = box_color[::-1]
     text_bg_y1 = max(0, y1 - text_h)
-    
-    draw.rectangle([x1, text_bg_y1, x1 + text_w, text_bg_y1 + text_h], fill=rgb_box_color)
-    draw.text((x1, text_bg_y1), text, fill=text_color, font=font)
+
+    # 保证文字背景和文字都在图像范围内，避免右侧被裁掉（末尾字符丢失）
+    img_w, img_h = pil_im.size
+    text_x = max(0, min(x1, max(0, img_w - text_w - 1)))
+    text_bg_x2 = min(img_w - 1, text_x + text_w)
+    text_bg_y2 = min(img_h - 1, text_bg_y1 + text_h)
+
+    draw.rectangle([text_x, text_bg_y1, text_bg_x2, text_bg_y2], fill=rgb_box_color)
+    draw.text((text_x, text_bg_y1), text, fill=text_color, font=font)
     
     return cv2.cvtColor(np.array(pil_im), cv2.COLOR_RGB2BGR)
 

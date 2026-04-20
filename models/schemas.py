@@ -22,9 +22,17 @@ class DetectionResultRemarksUpdate(BaseModel):
 
 
 class ReviewUpdate(BaseModel):
-    ids: list[int]
+    # 支持两种格式：
+    # 1) 图片级: [123, 124]
+    # 2) 病害级(virtual_id): ["123_0", "123_2"]
+    ids: list[int | str]
     status: int  # 1 高危, 2 误判
     remarks: str = ""
+    # 前端扩展：复检动作与人工调整等级
+    # review_action: "pass" | "override" | "abnormal"
+    review_action: str | None = None
+    # manual_level: "无" | "轻微" | "中等" | "高危" | "未定"（override 时）
+    manual_level: str | None = None
 
 
 class WorkOrderCreate(BaseModel):

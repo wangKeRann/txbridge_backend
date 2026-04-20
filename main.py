@@ -8,6 +8,7 @@ import os
 import time
 import base64
 import sqlite3
+import re
 import requests
 import uuid
 import json
@@ -114,14 +115,21 @@ def save_critical_frame_to_db(project_id: int, cycle_id: int, raw_bytes: bytes, 
     try:
         cur.execute("""
             INSERT INTO detection_results 
-            (cycle_id, filename, raw_path, result_path, op, total_defects, defect_counts, max_confidence, has_high_conf, is_secondary_processed, confidence, severity, remarks)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (cycle_id, filename, raw_path, result_path, op,
+             total_defects, defect_counts, max_confidence, has_high_conf,
+             fast_total_defects, fast_defect_counts, fast_max_confidence, fast_has_high_conf,
+             is_secondary_processed, confidence, severity, remarks)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             cycle_id,
             raw_filename,
             f"/api/uploads/archive_raw/{raw_filename}",
             f"/api/uploads/results_detect/{result_filename}",
             2, 
+            total_defects,
+            str(res_json.get("defect_counts", {})).replace("'", '"'),
+            max_confidence,
+            1 if is_high else 0,
             total_defects,
             str(res_json.get("defect_counts", {})).replace("'", '"'),
             max_confidence,
@@ -202,6 +210,84 @@ async def websocket_stream_detect(websocket: WebSocket, project_id: int = 0, cyc
 # ==========================================
 # 核心功能 3：批量触发 8002 级联分割 (异步任务)
 # ==========================================
+def _safe_name(text: str) -> str:
+    s = str(text or "").strip()
+    # 仅保留中英文、数字、下划线、短横线
+    s = re.sub(r"[^\w\u4e00-\u9fa5-]+", "_", s)
+    return s[:40] if s else "unknown"
+
+
+def _save_b64_image(b64_str: str, out_path: Path):
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(base64.b64decode(b64_str))
+
+
+def _as_float(v, default: float | None = None) -> float | None:
+    try:
+        if v is None:
+            return default
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _needs_review_for_defect(det: dict) -> tuple[bool, list[str], dict]:
+    """
+    病害级复检规则（命中任意一条即 needs_review=1）：
+    1) risk_level == 高危
+    2) confidence < 0.7
+    3) 几何参数落在“高危阈值下界的 5% 临界区间”
+    """
+    reasons: list[str] = []
+    hit: dict = {}
+
+    risk = str(det.get("risk_level") or det.get("riskLevel") or det.get("risk") or det.get("severity") or "").strip()
+    if risk == "高危":
+        reasons.append("HIGH_RISK")
+
+    conf = _as_float(det.get("confidence"), default=None)
+    if conf is not None and conf < 0.7:
+        reasons.append("LOW_CONF")
+        hit["confidence"] = conf
+
+    disease_type = str(det.get("disease_type") or det.get("disease_name") or det.get("class") or "").strip()
+    geom = det.get("geometry_params") or det.get("geom_params") or {}
+    if isinstance(geom, str) and geom.strip():
+        try:
+            geom = json.loads(geom)
+        except Exception:
+            geom = {}
+    if not isinstance(geom, dict):
+        geom = {}
+
+    near_items: list[dict] = []
+
+    # 面积类：泛碱(0.2㎡), 剥落(0.1㎡)
+    if disease_type in ("泛碱", "剥落"):
+        threshold = 0.2 if disease_type == "泛碱" else 0.1
+        area = _as_float(geom.get("area_m2"), default=None)
+        if area is not None and (threshold * 0.95) <= area < threshold:
+            near_items.append(
+                {"metric": "area_m2", "value": area, "range": [threshold * 0.95, threshold], "threshold": threshold}
+            )
+
+    # 裂缝：长度>=1m 或 宽度>=0.2mm，临界区：长度[0.95,1) 或 宽度[0.19,0.2)
+    if disease_type == "裂缝":
+        length_m = _as_float(geom.get("length_m"), default=None)
+        width_mm = _as_float(geom.get("width_mm"), default=None)
+        if length_m is not None and (1.0 * 0.95) <= length_m < 1.0:
+            near_items.append({"metric": "length_m", "value": length_m, "range": [0.95, 1.0], "threshold": 1.0})
+        if width_mm is not None and (0.2 * 0.95) <= width_mm < 0.2:
+            near_items.append({"metric": "width_mm", "value": width_mm, "range": [0.19, 0.2], "threshold": 0.2})
+
+    if near_items:
+        reasons.append("NEAR_THRESHOLD")
+        hit["near_threshold"] = near_items
+
+    return (len(reasons) > 0), reasons, hit
+
+
 def perform_secondary_segmentation():
     """后台任务：扫描数据库中高危且未处理的图片，发送给 8002 进行精细分割"""
     conn = get_conn()
@@ -211,7 +297,7 @@ def perform_secondary_segmentation():
     cur.execute("""
         SELECT id, filename, raw_path 
         FROM detection_results 
-        WHERE has_high_conf = 1 AND is_secondary_processed = 0
+        WHERE (fast_has_high_conf = 1 OR has_high_conf = 1) AND is_secondary_processed = 0
     """)
     tasks = cur.fetchall()
     
@@ -249,52 +335,128 @@ def perform_secondary_segmentation():
             has_high_conf_db = None
             confidence_new = None
             severity_level_new = None
+            precise_total_defects_db = None
+            precise_max_confidence_db = None
+            precise_high_risk_count_db = None
+            precise_has_high_risk_db = None
+            needs_review_db = None
+            needs_review_reasons_db = None
+            review_stats_db = None
             if resp.status_code == 200:
                 res_json = resp.json()
                 detection_items = res_json.get("detections", []) or []
-                if isinstance(detection_items, list) and detection_items:
-                    detection_items_json = json.dumps(detection_items, ensure_ascii=False)
-                    total_defects_new = len(detection_items)
-                    counts = {}
-                    max_conf = 0.0
-                    for it in detection_items:
-                        cls_name = (
-                            it.get("disease_type")
-                            or it.get("disease_name")
-                            or it.get("class")
-                            or "未知"
-                        )
-                        counts[cls_name] = int(counts.get(cls_name, 0)) + 1
-                        try:
-                            c = float(it.get("confidence") or 0.0)
-                            if c > max_conf:
-                                max_conf = c
-                        except (TypeError, ValueError):
-                            pass
-                    defect_counts_new = json.dumps(counts, ensure_ascii=False)
-                    max_confidence_new = max_conf
-                    has_high_conf_new = is_high_risk_detection(
-                        total_defects_new, max_confidence_new, threshold=0.9
-                    )
-                    has_high_conf_db = 1 if has_high_conf_new else 0
-                    severity_level_new = severity_from_detection(
-                        total_defects_new,
-                        max_confidence_new,
-                        high_threshold=0.9,
-                        mid_threshold=0.6,
-                    )
-                    confidence_new = max_confidence_new
 
-                seg_b64 = res_json.get("image_base64", "")
+                # 1) 保存全景分割图（作为兜底图）
+                segment_paths = []
+                seg_b64 = res_json.get("image_base64", "") or ""
                 if seg_b64:
-                    seg_filename = f"seg_{filename}"
+                    seg_filename = f"seg_overall_{Path(filename).stem}_{uuid.uuid4().hex[:6]}.jpg"
                     seg_local_path = UPLOADS_ROOT / "results_segment" / seg_filename
-                    seg_local_path.parent.mkdir(parents=True, exist_ok=True)
-                    
-                    with open(seg_local_path, "wb") as f:
-                        f.write(base64.b64decode(seg_b64))
-                    segment_paths_json = json.dumps([f"/api/uploads/results_segment/{seg_filename}"])
-                    print(f"✅ 任务 ID [{task_id}] 分割完成！")
+                    _save_b64_image(seg_b64, seg_local_path)
+                    segment_paths.append(f"/api/uploads/results_segment/{seg_filename}")
+
+                # 2) 保存每病害单图，并写回 single_image_path，移除 single_image_base64
+                new_items = []
+                if isinstance(detection_items, list) and detection_items:
+                    for i, det in enumerate(detection_items, start=1):
+                        det = dict(det or {})
+                        single_b64 = det.get("single_image_base64") or ""
+                        disease_type = det.get("disease_type") or det.get("disease_name") or "unknown"
+                        disease_type_safe = _safe_name(disease_type)
+
+                        single_path_api = ""
+                        if single_b64:
+                            single_filename = f"seg_single_{i}_{disease_type_safe}_{uuid.uuid4().hex[:6]}.jpg"
+                            single_local_path = UPLOADS_ROOT / "results_segment" / single_filename
+                            _save_b64_image(single_b64, single_local_path)
+                            single_path_api = f"/api/uploads/results_segment/{single_filename}"
+
+                        det.pop("single_image_base64", None)
+                        det["single_image_path"] = single_path_api
+                        new_items.append(det)
+
+                # 3) 复检规则（病害级 + 图片级聚合）
+                reasons_counter = {"HIGH_RISK": 0, "LOW_CONF": 0, "NEAR_THRESHOLD": 0}
+                aggregated_reasons: set[str] = set()
+                needs_review_count = 0
+                precise_high_risk_count = 0
+                for det in new_items:
+                    needs_review, reasons, hit = _needs_review_for_defect(det)
+                    det["needs_review"] = 1 if needs_review else 0
+                    det["needs_review_reasons"] = reasons
+                    det["review_threshold_hit"] = hit
+                    risk = str(
+                        det.get("risk_level")
+                        or det.get("riskLevel")
+                        or det.get("risk")
+                        or det.get("severity")
+                        or ""
+                    ).strip()
+                    det["defect_high_risk"] = 1 if risk == "高危" else 0
+                    if det["defect_high_risk"] == 1:
+                        precise_high_risk_count += 1
+                    if needs_review:
+                        needs_review_count += 1
+                        for r in reasons:
+                            aggregated_reasons.add(r)
+                            if r in reasons_counter:
+                                reasons_counter[r] += 1
+
+                needs_review_db = 1 if needs_review_count > 0 else 0
+                needs_review_reasons_db = json.dumps(sorted(list(aggregated_reasons)), ensure_ascii=False)
+                review_stats_db = json.dumps(
+                    {
+                        "total": len(new_items),
+                        "needs_review": needs_review_count,
+                        "high_risk": reasons_counter["HIGH_RISK"],
+                        "low_conf": reasons_counter["LOW_CONF"],
+                        "near_threshold": reasons_counter["NEAR_THRESHOLD"],
+                    },
+                    ensure_ascii=False,
+                )
+
+                # 4) 统计信息（按 new_items 计算）
+                detection_items_json = json.dumps(new_items, ensure_ascii=False)
+                segment_paths_json = json.dumps(segment_paths, ensure_ascii=False)
+                total_defects_new = len(new_items)
+                counts = {}
+                max_conf = 0.0
+                for it in new_items:
+                    cls_name = (
+                        it.get("disease_type")
+                        or it.get("disease_name")
+                        or it.get("class")
+                        or "未知"
+                    )
+                    counts[cls_name] = int(counts.get(cls_name, 0)) + 1
+                    try:
+                        c = float(it.get("confidence") or 0.0)
+                        if c > max_conf:
+                            max_conf = c
+                    except (TypeError, ValueError):
+                        pass
+
+                defect_counts_new = json.dumps(counts, ensure_ascii=False)
+                max_confidence_new = max_conf
+                precise_total_defects_db = total_defects_new
+                precise_max_confidence_db = max_confidence_new
+                precise_high_risk_count_db = precise_high_risk_count
+                precise_has_high_risk_db = 1 if precise_high_risk_count > 0 else 0
+                has_high_conf_new = is_high_risk_detection(
+                    total_defects_new, max_confidence_new, threshold=0.9
+                )
+                has_high_conf_db = 1 if has_high_conf_new else 0
+                severity_level_new = severity_from_detection(
+                    total_defects_new,
+                    max_confidence_new,
+                    high_threshold=0.9,
+                    mid_threshold=0.6,
+                )
+                confidence_new = max_confidence_new
+
+                print(
+                    f"✅ 任务 ID [{task_id}] 分割完成！病害数={total_defects_new}，需复检={needs_review_count}"
+                )
             
             # 无论是否成功都标记为已处理，防止卡任务
             cur.execute("""
@@ -307,6 +469,13 @@ def perform_secondary_segmentation():
                     has_high_conf = COALESCE(?, has_high_conf),
                     confidence = COALESCE(?, confidence),
                     severity = COALESCE(?, severity),
+                    precise_total_defects = COALESCE(?, precise_total_defects),
+                    precise_max_confidence = COALESCE(?, precise_max_confidence),
+                    precise_high_risk_count = COALESCE(?, precise_high_risk_count),
+                    precise_has_high_risk = COALESCE(?, precise_has_high_risk),
+                    needs_review = COALESCE(?, needs_review),
+                    needs_review_reasons = COALESCE(?, needs_review_reasons),
+                    review_stats = COALESCE(?, review_stats),
                     is_secondary_processed = 1, op = 1
                 WHERE id = ?
             """, (
@@ -318,6 +487,13 @@ def perform_secondary_segmentation():
                     has_high_conf_db,
                 confidence_new,
                 severity_level_new,
+                precise_total_defects_db,
+                precise_max_confidence_db,
+                precise_high_risk_count_db,
+                precise_has_high_risk_db,
+                needs_review_db,
+                needs_review_reasons_db,
+                review_stats_db,
                 task_id
             ))
             conn.commit()

@@ -2,11 +2,12 @@
 import logging
 import shutil
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 
 from database import get_conn
 from models import CycleCreate
 from services import get_cycle_path, ensure_cycle_dirs
+from services.diagnostic_summary import DiagnosticMode, build_diagnostic_payload
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="", tags=["cycles"])
@@ -64,6 +65,51 @@ def delete_cycle(cycle_id: int):
     if cycle_dir.exists():
         shutil.rmtree(cycle_dir, ignore_errors=True)
     return {"msg": "已删除"}
+
+
+@router.get("/cycles/{cycle_id}/diagnostic-summary")
+def get_diagnostic_summary(
+    cycle_id: int,
+    mode: DiagnosticMode = Query(DiagnosticMode.merged, description="fast=仅8001；precise=仅8002；merged=合并口径"),
+):
+    """桥梁影像与 AI 诊断报告：周期级汇总（指标、病害类型、风险分布、叙事文案）。"""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, project_id, start_date, end_date FROM inspection_cycles WHERE id = ?",
+        (cycle_id,),
+    )
+    c_row = cur.fetchone()
+    if not c_row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="cycle not found")
+
+    cycle = dict(c_row)
+    project_id = cycle["project_id"]
+    cur.execute(
+        "SELECT id, name, address, unit FROM projects WHERE id = ?",
+        (project_id,),
+    )
+    p_row = cur.fetchone()
+    if not p_row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="project not found")
+
+    project = dict(p_row)
+    cur.execute(
+        """
+        SELECT filename, fast_has_high_conf, fast_defect_counts, fast_total_defects, fast_max_confidence,
+               precise_high_risk_count, needs_review, detection_items, defect_counts, total_defects,
+               max_confidence
+        FROM detection_results
+        WHERE cycle_id = ?
+        """,
+        (cycle_id,),
+    )
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+
+    return build_diagnostic_payload(project=project, cycle=cycle, rows=rows, mode=mode)
 
 
 @router.get("/cycles", response_model=list)
