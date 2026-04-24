@@ -10,10 +10,14 @@ import base64
 import sqlite3
 import re
 import requests
+try:
+    import alibabacloud_oss_v2 as oss
+except ImportError:
+    oss = None
 import uuid
 import json
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, Request, BackgroundTasks, WebSocket, WebSocketDisconnect
@@ -42,10 +46,24 @@ ALLOWED_ORIGINS = [
     "http://127.0.0.1:5173",
     "http://localhost:8080",
     "http://127.0.0.1:8080",
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+    "http://localhost:5501",
+    "http://127.0.0.1:5501",
 ]
 
 app = FastAPI(title="智慧桥梁监测 API", version="2.0")
 logger = logging.getLogger("uvicorn.error")
+
+# ==========================================
+# COPC 点云模型 OSS 配置
+# ==========================================
+# 生产环境建议通过环境变量注入，不要把 AccessKey 写进代码。
+OSS_REGION = os.getenv("OSS_REGION", "cn-hangzhou")
+OSS_BUCKET = os.getenv("OSS_BUCKET", "bridge-1")
+OSS_COPC_KEY = os.getenv("OSS_COPC_KEY", "pointcloud/copc/model.copc.laz")
+OSS_SIGN_EXPIRES_SECONDS = int(os.getenv("OSS_SIGN_EXPIRES_SECONDS", "7200"))
+OSS_ALLOWED_PREFIX = os.getenv("OSS_ALLOWED_PREFIX", "pointcloud/copc/")
 
 def _cors_headers(origin: str | None):
     if origin and origin in ALLOWED_ORIGINS:
@@ -80,6 +98,107 @@ app.add_middleware(
 )
 
 
+
+# ==========================================
+# COPC 点云模型访问接口：生成 OSS 临时签名 URL
+# ==========================================
+def _validate_copc_key(key: str) -> str:
+    """
+    只允许前端获取 pointcloud/copc/ 下的 .copc.laz 文件。
+    防止用户通过 query 参数请求 bucket 内其他对象。
+    """
+    key = (key or OSS_COPC_KEY).strip()
+
+    if not key:
+        raise ValueError("COPC object key cannot be empty")
+
+    if key.startswith("/") or ".." in key or "\\" in key:
+        raise ValueError("Invalid COPC object key")
+
+    if not key.startswith(OSS_ALLOWED_PREFIX):
+        raise ValueError(f"COPC object key must start with {OSS_ALLOWED_PREFIX}")
+
+    if not key.lower().endswith(".copc.laz"):
+        raise ValueError("Only .copc.laz files are allowed")
+
+    return key
+
+
+def _get_oss_client():
+    """创建 OSS SDK V2 客户端。凭证从环境变量读取。"""
+    if oss is None:
+        raise RuntimeError(
+            "缺少依赖 alibabacloud-oss-v2，请先执行：pip install alibabacloud-oss-v2"
+        )
+
+    credentials_provider = oss.credentials.EnvironmentVariableCredentialsProvider()
+
+    cfg = oss.config.load_default()
+    cfg.credentials_provider = credentials_provider
+    cfg.region = OSS_REGION
+
+    return oss.Client(cfg)
+
+
+@app.get("/api/pointcloud/copc-url")
+async def get_pointcloud_copc_url(key: str | None = None):
+    """
+    返回 COPC 点云文件的 OSS 临时签名 URL。
+
+    前端使用流程：
+    1. 请求 /api/pointcloud/copc-url
+    2. 拿到 data.url
+    3. 交给 Giro3D / COPC viewer 通过 HTTP Range 按需读取
+
+    默认文件：pointcloud/copc/model.copc.laz
+    """
+    try:
+        object_key = _validate_copc_key(key or OSS_COPC_KEY)
+        client = _get_oss_client()
+
+        result = client.presign(
+            oss.GetObjectRequest(
+                bucket=OSS_BUCKET,
+                key=object_key,
+            ),
+            expires=timedelta(seconds=OSS_SIGN_EXPIRES_SECONDS),
+        )
+
+        return JSONResponse(
+            content={
+                "status": "success",
+                "bucket": OSS_BUCKET,
+                "region": OSS_REGION,
+                "key": object_key,
+                "url": result.url,
+                "expires_in_seconds": OSS_SIGN_EXPIRES_SECONDS,
+            }
+        )
+    except Exception as exc:
+        logger.exception("生成 COPC OSS 签名 URL 失败: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "error",
+                "msg": "生成 COPC OSS 签名 URL 失败",
+                "detail": str(exc),
+            },
+        )
+
+
+@app.get("/api/pointcloud/copc-config")
+async def get_pointcloud_copc_config():
+    """给前端查看当前后端默认加载哪个 COPC 对象。不会返回 AccessKey。"""
+    return JSONResponse(
+        content={
+            "status": "success",
+            "bucket": OSS_BUCKET,
+            "region": OSS_REGION,
+            "default_key": OSS_COPC_KEY,
+            "allowed_prefix": OSS_ALLOWED_PREFIX,
+            "expires_in_seconds": OSS_SIGN_EXPIRES_SECONDS,
+        }
+    )
 # ==========================================
 # 核心功能 1：落库逻辑 (存在病害且置信度 >= 0.9 自动触发)
 # ==========================================
